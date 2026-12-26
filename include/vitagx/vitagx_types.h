@@ -753,6 +753,7 @@ typedef struct {
     uint32_t draws_fast_tier;
     uint32_t draws_std_tier;
     uint32_t draws_full_tier;
+    uint32_t draws_specialized;
     uint32_t draws_culled_cpu;
     uint32_t vertices_submitted;
     uint32_t triangles_submitted;
@@ -762,6 +763,9 @@ typedef struct {
     uint32_t dl_cache_hits;
     uint32_t dl_cache_misses;
     uint32_t pipeline_cache_size;
+    uint32_t spec_shader_hits;
+    uint32_t spec_shader_misses;
+    uint32_t spec_shaders_resident;
     uint32_t efb_copies;
 } VgxStats;
 

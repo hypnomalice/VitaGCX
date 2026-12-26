@@ -60,6 +60,11 @@ void vgx_apply_viewport_and_scissor(void) {}
 void vgx_clear_efb(bool clear_color, bool clear_depth) { (void)clear_color; (void)clear_depth; }
 void vgx_invalidate_tex_all(void) {}
 void vgx_invalidate_dl_cache(void) {}
+VgxResult vgx_shadergen_load_bank_file(const char *path) { (void)path; return VGX_OK; }
+VgxResult vgx_shadergen_load_bank_mem(const void *data, size_t bytes) { (void)data; (void)bytes; return VGX_OK; }
+void vgx_shadergen_unload_bank(void) {}
+void vgx_shadergen_enable_miss_dump(const char *dump_dir) { (void)dump_dir; }
+void vgx_shadergen_enable_runtime_cg(const char *cache_dir) { (void)cache_dir; }
 void vgx_copy_tex(void *dest_key, bool clear) { (void)dest_key; (void)clear; g_vgx.stats.efb_copies++; }
 VgxResult vgx_begin_subtarget(void *dest_key, uint16_t width, uint16_t height, bool cc, bool cd) {
     (void)dest_key; (void)width; (void)height; (void)cc; (void)cd; return VGX_OK;

@@ -5,7 +5,7 @@ if(DEFINED ENV{VITASDK} AND NOT DEFINED CMAKE_TOOLCHAIN_FILE)
     set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake" CACHE PATH "VitaSDK toolchain file")
 endif()
 
-project(VitaGX VERSION 1.0.0 LANGUAGES C)
+project(VitaGX VERSION 1.1.0 LANGUAGES C)
 
 if(NOT VITA)
     message(FATAL_ERROR "VitaGX requires the PS Vita (VitaSDK) toolchain")
@@ -29,6 +29,7 @@ add_library(VitaGX STATIC
     src/vgx_state.c
     src/vgx_tex.c
     src/vgx_dl.c
+    src/vgx_shadergen.c
     src/vgx_render.c
 )
 add_library(VitaGX::VitaGX ALIAS VitaGX)

@@ -159,6 +159,7 @@ static void draw_cube(float s) {
 
 int main(void) {
     sceIoMkdir(OUT_DIR, 0777);
+    sceIoMkdir(OUT_DIR "/missed_cg", 0777);
     vgxm_set_error_callback(on_vgxm_error);
 
     VgxmDesc mdesc;
@@ -179,6 +180,7 @@ int main(void) {
         sceKernelExitProcess(1);
         return 1;
     }
+    vgx_shadergen_enable_miss_dump(OUT_DIR "/missed_cg");
 
     build_cmpr_tex();
     build_c8_tex();
@@ -479,7 +481,9 @@ int main(void) {
                 fprintf(f, "DL_HITS=%u DL_MISSES=%u\n", xs.dl_cache_hits, xs.dl_cache_misses);
                 fprintf(f, "TEX_HITS=%u TEX_MISSES=%u RESIDENT=%u\n",
                         xs.tex_cache_hits, xs.tex_cache_misses, xs.tex_cache_resident);
-                fprintf(f, "PIPELINE_CACHE=%u EFB_COPIES=%u\n", xs.pipeline_cache_size, sub_xs.efb_copies);
+                fprintf(f, "PIPELINE_CACHE=%u EFB_COPIES=%u SPEC_HITS=%u SPEC_MISSES=%u\n",
+                        xs.pipeline_cache_size, sub_xs.efb_copies,
+                        xs.spec_shader_hits, xs.spec_shader_misses);
                 fprintf(f, "CPU_MS=%.2f CDRAM_USED=%u\n", ms.frame_cpu_ms, ms.cdram_used_bytes);
                 fclose(f);
             }

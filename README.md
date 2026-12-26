@@ -12,6 +12,9 @@ VitaGX provides a reusable, zero-runtime-compiler-required `GX` → `VitaGXM` la
   - **Standard (`vgx_std`):** Up to 4 TEV stages, 2 color channels, 4 lights (diffuse/spot/specular), 4 texgens.
   - **Full (`vgx_full`):** Up to 8 TEV stages, 8 lights, TEV channel swap tables, TEV compare ops.
   - **Dedicated Z-Texture (`vgx_ztex`):** Isolated `: DEPTH` fragment shader for `VGX_TF_Z8`, `VGX_TF_Z16`, and `VGX_TF_Z24X8` (`VGX_ZT_REPLACE` / `VGX_ZT_ADD`), preserving 100% SGX543 Early-Z / HSR on all regular draws.
+- **Specialized TEV Shader-Bank Codegen (`vitagx_shadergen.h` + `tools/vgx_bake_bank.py`):**
+  - Records canonical `(VgxVertKey, VgxFragKey)` misses to `.cg` (`vgx_shadergen_enable_miss_dump()`), bakes them offline into a game-specific `.gxb` bank (`python tools/vgx_bake_bank.py --in missed_cg --out game_shaders.gxb`), and loads them at startup (`vgx_shadergen_load_bank_file("app0:game_shaders.gxb")`).
+  - Emits branch-free, unrolled Cg with **zero `discard` on opaque materials** (unlocking full SGX543 TBDR Early-Z / HSR), falling back seamlessly to the embedded 35 KB ubershader bank on any unbaked key — or compiling on-device via `vgx_shadergen_enable_runtime_cg()` when VitaGXM runtime Cg is enabled.
 - **Complete GC/Wii texture & TLUT codec (`vitagx_tex.h`):**
   - Decodes all 11 GameCube/Wii texture formats (`I4`, `I8`, `IA4`, `IA8`, `RGB565`, `RGB5A3`, `RGBA8`, `C4`, `C8`, `C14X2`, `CMPR`), all 3 TLUT formats (`IA8`, `RGB565`, `RGB5A3`), and Z-textures.
   - **Lossless direct `CMPR` → SGX543 `DXT1` transcoder** (8× CDRAM savings over RGBA8 expansion).

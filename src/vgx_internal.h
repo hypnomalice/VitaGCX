@@ -16,6 +16,8 @@ extern "C" {
 #define VGX_MAX_SHADER_TEV_FULL 8u
 #define VGX_MAX_EXTERNAL_TEX    64u
 #define VGX_MAX_SUBTARGETS      16u
+#define VGX_SPEC_CACHE_CAP      128u
+#define VGX_SPEC_DUMP_SEEN_CAP  256u
 
 /* 64-byte SGX543 cache-line-aligned GPU vertex shared by all shader tiers */
 typedef struct {
@@ -122,7 +124,7 @@ typedef struct {
 } VgxShaderProgram;
 
 typedef struct {
-    uint8_t       tier;          /* 0=fast, 1=std, 2=full, 3=ztex */
+    uint8_t       tier;          /* 0=fast, 1=std, 2=full, 3=ztex, 4=specialized */
     uint8_t       blend_mode;
     uint8_t       blend_src;
     uint8_t       blend_dst;
@@ -130,7 +132,17 @@ typedef struct {
     uint8_t       color_mask;
     uint8_t       prim_kind;     /* 0=tri/fill, 1=line, 2=point */
     uint8_t       _pad;
+    uint64_t      vhash;         /* Non-zero only when tier == 4 */
+    uint64_t      fhash;         /* Non-zero only when tier == 4 */
 } VgxPipelineKey;
+
+typedef struct {
+    uint64_t         hash;
+    VgxmShader      *shader;
+    VgxShaderProgram uniforms;   /* Only relevant stage uniforms populated */
+    bool             in_use;
+    bool             miss_cached;/* True = tried bank/runtime and missed (avoid repeated lookups) */
+} VgxSpecShaderEntry;
 
 typedef struct {
     VgxPipelineKey key;
@@ -285,9 +297,20 @@ typedef struct {
 
 #ifndef VITAGX_HOST_ONLY
     /* VitaGXM resources */
-    VgxmBank         *shader_bank;
-    VgxShaderProgram  progs[4]; /* 0=fast, 1=std, 2=full, 3=ztex */
-    VgxmTexture      *white_tex;
+    VgxmBank          *shader_bank;
+    VgxShaderProgram   progs[4]; /* 0=fast, 1=std, 2=full, 3=ztex */
+    VgxmTexture       *white_tex;
+
+    /* Specialized TEV shader bank, lookup caches, miss-dump & runtime Cg */
+    VgxmBank          *spec_bank;
+    VgxSpecShaderEntry spec_vcache[VGX_SPEC_CACHE_CAP];
+    VgxSpecShaderEntry spec_fcache[VGX_SPEC_CACHE_CAP];
+    uint32_t           spec_vcount;
+    uint32_t           spec_fcount;
+    char               miss_dump_dir[192];
+    char               runtime_cg_dir[192];
+    uint64_t           dumped_hashes[VGX_SPEC_DUMP_SEEN_CAP];
+    uint32_t           dumped_count;
 
     VgxPipelineEntry *pipe_cache;
     uint32_t          pipe_count;

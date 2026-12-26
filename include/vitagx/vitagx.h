@@ -5,6 +5,7 @@
 #include "vitagx_types.h"
 #include "vitagx_tex.h"
 #include "vitagx_dl.h"
+#include "vitagx_shadergen.h"
 
 #ifndef VITAGX_HOST_ONLY
 #include <vitagxm/vitagxm.h>
