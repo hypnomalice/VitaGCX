@@ -13,9 +13,9 @@ jobs:
       - name: Run host unit tests (-Werror)
         run: |
           mkdir -p build_host
-          SRCS="src/vgx_context.c src/vgx_state.c src/vgx_tex.c src/vgx_dl.c src/vgx_shadergen.c src/vgx_render.c"
-          for t in test_vgx_tex test_vgx_dl test_vgx_state test_vgx_shadergen; do
-            gcc -std=c11 -O2 -Wall -Wextra -Werror -DVITAGX_HOST_ONLY -Iinclude -Isrc tests/${t}.c $SRCS -lm -o build_host/${t}
+          SRCS="src/vgcx_context.c src/vgcx_state.c src/vgcx_tex.c src/vgcx_dl.c src/vgcx_shadergen.c src/vgcx_render.c"
+          for t in test_vgcx_tex test_vgcx_dl test_vgcx_state test_vgcx_shadergen; do
+            gcc -std=c11 -O2 -Wall -Wextra -Werror -DVITAGCX_HOST_ONLY -Iinclude -Isrc tests/${t}.c $SRCS -lm -o build_host/${t}
             ./build_host/${t}
           done
 
@@ -27,13 +27,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Fetch VitaGXM
         run: git clone --depth 1 https://github.com/hypnomalice/VitaGXM.git /tmp/VitaGXM
-      - name: Build & install libVitaGX.a (ARMv7 Release)
+      - name: Build & install libVitaGCX.a (ARMv7 Release)
         run: |
           cmake -S . -B build_vita \
             -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DVITAGX_VITAGXM_DIR=/tmp/VitaGXM \
-            -DVITAGX_BUILD_EXAMPLES=ON
+            -DVITAGCX_VITAGXM_DIR=/tmp/VitaGXM \
+            -DVITAGCX_BUILD_EXAMPLES=ON
           cmake --build build_vita -j"$(nproc)"
           cmake --install build_vita --prefix /tmp/stage
           ! grep -rn "gc-sections" /tmp/stage/lib/cmake /tmp/stage/lib/pkgconfig

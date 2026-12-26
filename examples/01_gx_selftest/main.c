@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * VitaGX Hardware Self-Test VPK (VGXST0001)
+ * VitaGCX Hardware Self-Test VPK (VGCXS0001)
  * Exercises GameCube/Wii GX rendering on real PS Vita hardware:
  *   1. Embedded 35 KB precompiled MIT TEV shader bank (Fast / Std / Full / ZTex)
  *   2. 3D lit cube with GX_LIGHT0 + direct CMPR->DXT1 texture
@@ -10,11 +10,11 @@
  *   6. Zero-stall EFB subtarget capture (128x128) textured onto a main-scene panel
  *   7. GX_TF_Z8 Z-Texture depth-erase pass (verifies far-depth reset)
  *
- * Captures ux0:data/vitagx_selftest/report.txt and selftest.bmp on frame 15.
+ * Captures ux0:data/vitagcx_selftest/report.txt and selftest.bmp on frame 15.
  * Press START to exit.
  */
-#include <vitagx/vitagx.h>
-#include <vitagx/vitagx_gx_compat.h>
+#include <vitagcx/vitagcx.h>
+#include <vitagcx/vitagcx_gx_compat.h>
 #include <vitagxm/vitagxm.h>
 #include <vitagxm/vitagxm_2d.h>
 
@@ -26,9 +26,9 @@
 #include <stdio.h>
 #include <string.h>
 
-#define OUT_DIR  "ux0:data/vitagx_selftest"
-#define OUT_LOG  "ux0:data/vitagx_selftest/report.txt"
-#define OUT_BMP  "ux0:data/vitagx_selftest/selftest.bmp"
+#define OUT_DIR  "ux0:data/vitagcx_selftest"
+#define OUT_LOG  "ux0:data/vitagcx_selftest/report.txt"
+#define OUT_BMP  "ux0:data/vitagcx_selftest/selftest.bmp"
 
 static uint32_t g_vgxm_errors = 0u;
 static char     g_last_err[128] = "none";
@@ -170,43 +170,43 @@ int main(void) {
         return 1;
     }
 
-    VgxDesc xdesc;
-    vgx_desc_defaults(&xdesc);
-    VgxResult xinit = vgx_init(&xdesc);
-    if (xinit != VGX_OK) {
+    VgcxDesc xdesc;
+    vgcx_desc_defaults(&xdesc);
+    VgcxResult xinit = vgcx_init(&xdesc);
+    if (xinit != VGCX_OK) {
         FILE *f = fopen(OUT_LOG, "wb");
-        if (f) { fprintf(f, "FAIL: vgx_init returned %d (err=%s)\n", (int)xinit, g_last_err); fclose(f); }
+        if (f) { fprintf(f, "FAIL: vgcx_init returned %d (err=%s)\n", (int)xinit, g_last_err); fclose(f); }
         vgxm_shutdown();
         sceKernelExitProcess(1);
         return 1;
     }
-    vgx_shadergen_enable_miss_dump(OUT_DIR "/missed_cg");
+    vgcx_shadergen_enable_miss_dump(OUT_DIR "/missed_cg");
 
     build_cmpr_tex();
     build_c8_tex();
     memset(g_z8_far_tex, 0xFF, sizeof(g_z8_far_tex));
 
-    VgxTexObj tex_cmpr, tex_c8, tex_z8, tex_sub;
-    vgx_init_tex_obj(&tex_cmpr, g_cmpr_tex, 16, 16, VGX_TF_CMPR, VGX_REPEAT, VGX_REPEAT, false);
-    vgx_init_tex_obj_lod(&tex_cmpr, VGX_NEAR, VGX_NEAR, 0.0f, 0.0f, 0.0f, false, false, VGX_ANISO_1);
+    VgcxTexObj tex_cmpr, tex_c8, tex_z8, tex_sub;
+    vgcx_init_tex_obj(&tex_cmpr, g_cmpr_tex, 16, 16, VGCX_TF_CMPR, VGCX_REPEAT, VGCX_REPEAT, false);
+    vgcx_init_tex_obj_lod(&tex_cmpr, VGCX_NEAR, VGCX_NEAR, 0.0f, 0.0f, 0.0f, false, false, VGCX_ANISO_1);
 
-    VgxTlutObj tlut;
-    vgx_init_tlut_obj(&tlut, g_c8_tlut, VGX_TLUT_RGB5A3, 4);
-    vgx_load_tlut(&tlut, 0);
-    vgx_init_tex_obj_ci(&tex_c8, g_c8_tex, 16, 16, VGX_TF_C8, VGX_CLAMP, VGX_CLAMP, false, 0);
-    vgx_init_tex_obj_lod(&tex_c8, VGX_NEAR, VGX_NEAR, 0.0f, 0.0f, 0.0f, false, false, VGX_ANISO_1);
+    VgcxTlutObj tlut;
+    vgcx_init_tlut_obj(&tlut, g_c8_tlut, VGCX_TLUT_RGB5A3, 4);
+    vgcx_load_tlut(&tlut, 0);
+    vgcx_init_tex_obj_ci(&tex_c8, g_c8_tex, 16, 16, VGCX_TF_C8, VGCX_CLAMP, VGCX_CLAMP, false, 0);
+    vgcx_init_tex_obj_lod(&tex_c8, VGCX_NEAR, VGCX_NEAR, 0.0f, 0.0f, 0.0f, false, false, VGCX_ANISO_1);
 
-    vgx_init_tex_obj(&tex_z8, g_z8_far_tex, 8, 4, VGX_TF_Z8, VGX_CLAMP, VGX_CLAMP, false);
-    vgx_init_tex_obj(&tex_sub, g_subtarget_key, 128, 128, VGX_TF_RGBA8, VGX_CLAMP, VGX_CLAMP, false);
+    vgcx_init_tex_obj(&tex_z8, g_z8_far_tex, 8, 4, VGCX_TF_Z8, VGCX_CLAMP, VGCX_CLAMP, false);
+    vgcx_init_tex_obj(&tex_sub, g_subtarget_key, 128, 128, VGCX_TF_RGBA8, VGCX_CLAMP, VGCX_CLAMP, false);
 
     VgxMtx44 persp;
-    vgx_mtx_perspective(persp, 50.0f, 16.0f / 9.0f, 0.5f, 50.0f);
+    vgcx_mtx_perspective(persp, 50.0f, 16.0f / 9.0f, 0.5f, 50.0f);
 
-    VgxLightObj light0;
-    vgx_init_light_pos(&light0, 4.0f, 5.0f, 6.0f);
-    vgx_init_light_dir(&light0, 0.0f, 0.0f, -1.0f);
-    vgx_init_light_color(&light0, (VgxColor){ 255, 245, 220, 255 });
-    vgx_init_light_attn(&light0, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    VgcxLightObj light0;
+    vgcx_init_light_pos(&light0, 4.0f, 5.0f, 6.0f);
+    vgcx_init_light_dir(&light0, 0.0f, 0.0f, -1.0f);
+    vgcx_init_light_color(&light0, (VgcxColor){ 255, 245, 220, 255 });
+    vgcx_init_light_attn(&light0, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f);
 
     SceCtrlData pad;
     float angle = 0.45f;
@@ -220,70 +220,70 @@ int main(void) {
         vgxm_begin_frame();
 
         /* ---- Pass A: Zero-stall 128x128 EFB subtarget (no main FB ForceStore!) ---- */
-        vgx_set_copy_clear((VgxColor){ 28, 16, 56, 255 }, 0x00FFFFFFu);
-        vgx_begin_subtarget(g_subtarget_key, 128, 128, true, true);
+        vgcx_set_copy_clear((VgcxColor){ 28, 16, 56, 255 }, 0x00FFFFFFu);
+        vgcx_begin_subtarget(g_subtarget_key, 128, 128, true, true);
         {
             VgxMtx44 sub_p;
-            vgx_mtx_perspective(sub_p, 48.0f, 1.0f, 0.5f, 20.0f);
-            vgx_set_projection(sub_p, VGX_PERSPECTIVE);
-            vgx_set_viewport(0.0f, 0.0f, 640.0f, 480.0f, 0.0f, 1.0f);
-            vgx_set_scissor(0, 0, 640, 480);
+            vgcx_mtx_perspective(sub_p, 48.0f, 1.0f, 0.5f, 20.0f);
+            vgcx_set_projection(sub_p, VGCX_PERSPECTIVE);
+            vgcx_set_viewport(0.0f, 0.0f, 640.0f, 480.0f, 0.0f, 1.0f);
+            vgcx_set_scissor(0, 0, 640, 480);
 
             VgxMtx34 mv;
             mtx34_rot_xy_trans(mv, angle * 1.1f, -angle * 1.5f, 0.0f, 0.0f, -3.5f);
-            vgx_load_pos_mtx_imm(mv, VGX_PNMTX0);
-            vgx_load_nrm_mtx_imm(mv, VGX_PNMTX0);
-            vgx_set_current_mtx(VGX_PNMTX0);
+            vgcx_load_pos_mtx_imm(mv, VGCX_PNMTX0);
+            vgcx_load_nrm_mtx_imm(mv, VGCX_PNMTX0);
+            vgcx_set_current_mtx(VGCX_PNMTX0);
 
-            vgx_set_num_chans(1);
-            vgx_set_chan_ctrl(VGX_COLOR0A0, false, VGX_SRC_REG, VGX_SRC_VTX, 0, VGX_DF_NONE, VGX_AF_NONE);
-            vgx_set_num_tex_gens(1);
-            vgx_set_tex_coord_gen2(VGX_TEXCOORD0, VGX_TG_MTX2x4, VGX_TG_TEX0, VGX_IDENTITY, false, VGX_PTIDENTITY);
-            vgx_set_num_tev_stages(1);
-            vgx_set_tev_order(VGX_TEVSTAGE0, VGX_TEXCOORD0, VGX_TEXMAP0, VGX_COLOR0A0);
-            vgx_set_tev_op(VGX_TEVSTAGE0, VGX_MODULATE);
-            vgx_set_z_mode(true, VGX_LEQUAL, true);
-            vgx_set_blend_mode(VGX_BM_NONE, VGX_BL_ONE, VGX_BL_ZERO, VGX_LO_COPY);
-            vgx_set_cull_mode(VGX_CULL_BACK);
-            vgx_set_alpha_compare(VGX_ALWAYS, 0, VGX_AOP_AND, VGX_ALWAYS, 0);
-            vgx_set_fog(VGX_FOG_NONE, 0.0f, 1.0f, 0.5f, 20.0f, (VgxColor){0,0,0,255});
-            vgx_set_z_texture(VGX_ZT_DISABLE, VGX_TF_Z8, 0);
-            vgx_load_tex_obj(&tex_cmpr, VGX_TEXMAP0);
+            vgcx_set_num_chans(1);
+            vgcx_set_chan_ctrl(VGCX_COLOR0A0, false, VGCX_SRC_REG, VGCX_SRC_VTX, 0, VGCX_DF_NONE, VGCX_AF_NONE);
+            vgcx_set_num_tex_gens(1);
+            vgcx_set_tex_coord_gen2(VGCX_TEXCOORD0, VGCX_TG_MTX2x4, VGCX_TG_TEX0, VGCX_IDENTITY, false, VGCX_PTIDENTITY);
+            vgcx_set_num_tev_stages(1);
+            vgcx_set_tev_order(VGCX_TEVSTAGE0, VGCX_TEXCOORD0, VGCX_TEXMAP0, VGCX_COLOR0A0);
+            vgcx_set_tev_op(VGCX_TEVSTAGE0, VGCX_MODULATE);
+            vgcx_set_z_mode(true, VGCX_LEQUAL, true);
+            vgcx_set_blend_mode(VGCX_BM_NONE, VGCX_BL_ONE, VGCX_BL_ZERO, VGCX_LO_COPY);
+            vgcx_set_cull_mode(VGCX_CULL_BACK);
+            vgcx_set_alpha_compare(VGCX_ALWAYS, 0, VGCX_AOP_AND, VGCX_ALWAYS, 0);
+            vgcx_set_fog(VGCX_FOG_NONE, 0.0f, 1.0f, 0.5f, 20.0f, (VgcxColor){0,0,0,255});
+            vgcx_set_z_texture(VGCX_ZT_DISABLE, VGCX_TF_Z8, 0);
+            vgcx_load_tex_obj(&tex_cmpr, VGCX_TEXMAP0);
             draw_cube(0.95f);
         }
-        vgx_end_subtarget();
-        VgxStats sub_xs;
-        vgx_get_stats(&sub_xs);
+        vgcx_end_subtarget();
+        VgcxStats sub_xs;
+        vgcx_get_stats(&sub_xs);
 
         /* ---- Pass B: Main 960x544 GX Scene ---- */
-        VgxColor bg = { 18, 24, 38, 255 };
-        vgx_begin_frame(true, &bg, 1.0f);
-        vgx_set_projection(persp, VGX_PERSPECTIVE);
-        vgx_set_viewport(0.0f, 0.0f, 640.0f, 480.0f, 0.0f, 1.0f);
-        vgx_set_scissor(0, 0, 640, 480);
+        VgcxColor bg = { 18, 24, 38, 255 };
+        vgcx_begin_frame(true, &bg, 1.0f);
+        vgcx_set_projection(persp, VGCX_PERSPECTIVE);
+        vgcx_set_viewport(0.0f, 0.0f, 640.0f, 480.0f, 0.0f, 1.0f);
+        vgcx_set_scissor(0, 0, 640, 480);
 
         /* 1. Lit 3D Cube (Fast Tier + CMPR->DXT1 + GX_LIGHT0) */
         {
             VgxMtx34 mv;
             mtx34_rot_xy_trans(mv, 0.4f, angle, -2.5f, 0.7f, -6.0f);
-            vgx_load_pos_mtx_imm(mv, VGX_PNMTX0);
-            vgx_load_nrm_mtx_imm(mv, VGX_PNMTX0);
-            vgx_set_current_mtx(VGX_PNMTX0);
-            vgx_load_light_obj_imm(&light0, VGX_LIGHT0);
-            vgx_set_num_chans(1);
-            vgx_set_chan_amb_color(VGX_COLOR0A0, (VgxColor){ 55, 65, 85, 255 });
-            vgx_set_chan_mat_color(VGX_COLOR0A0, (VgxColor){ 255, 255, 255, 255 });
-            vgx_set_chan_ctrl(VGX_COLOR0A0, true, VGX_SRC_REG, VGX_SRC_REG, VGX_LIGHT0, VGX_DF_CLAMP, VGX_AF_NONE);
-            vgx_set_num_tex_gens(1);
-            vgx_set_tex_coord_gen2(VGX_TEXCOORD0, VGX_TG_MTX2x4, VGX_TG_TEX0, VGX_IDENTITY, false, VGX_PTIDENTITY);
-            vgx_set_num_tev_stages(1);
-            vgx_set_tev_order(VGX_TEVSTAGE0, VGX_TEXCOORD0, VGX_TEXMAP0, VGX_COLOR0A0);
-            vgx_set_tev_op(VGX_TEVSTAGE0, VGX_MODULATE);
-            vgx_set_cull_mode(VGX_CULL_BACK);
-            vgx_set_z_mode(true, VGX_LEQUAL, true);
-            vgx_set_alpha_compare(VGX_ALWAYS, 0, VGX_AOP_AND, VGX_ALWAYS, 0);
-            vgx_set_fog(VGX_FOG_NONE, 0.0f, 1.0f, 0.5f, 50.0f, (VgxColor){0,0,0,255});
-            vgx_load_tex_obj(&tex_cmpr, VGX_TEXMAP0);
+            vgcx_load_pos_mtx_imm(mv, VGCX_PNMTX0);
+            vgcx_load_nrm_mtx_imm(mv, VGCX_PNMTX0);
+            vgcx_set_current_mtx(VGCX_PNMTX0);
+            vgcx_load_light_obj_imm(&light0, VGCX_LIGHT0);
+            vgcx_set_num_chans(1);
+            vgcx_set_chan_amb_color(VGCX_COLOR0A0, (VgcxColor){ 55, 65, 85, 255 });
+            vgcx_set_chan_mat_color(VGCX_COLOR0A0, (VgcxColor){ 255, 255, 255, 255 });
+            vgcx_set_chan_ctrl(VGCX_COLOR0A0, true, VGCX_SRC_REG, VGCX_SRC_REG, VGCX_LIGHT0, VGCX_DF_CLAMP, VGCX_AF_NONE);
+            vgcx_set_num_tex_gens(1);
+            vgcx_set_tex_coord_gen2(VGCX_TEXCOORD0, VGCX_TG_MTX2x4, VGCX_TG_TEX0, VGCX_IDENTITY, false, VGCX_PTIDENTITY);
+            vgcx_set_num_tev_stages(1);
+            vgcx_set_tev_order(VGCX_TEVSTAGE0, VGCX_TEXCOORD0, VGCX_TEXMAP0, VGCX_COLOR0A0);
+            vgcx_set_tev_op(VGCX_TEVSTAGE0, VGCX_MODULATE);
+            vgcx_set_cull_mode(VGCX_CULL_BACK);
+            vgcx_set_z_mode(true, VGCX_LEQUAL, true);
+            vgcx_set_alpha_compare(VGCX_ALWAYS, 0, VGCX_AOP_AND, VGCX_ALWAYS, 0);
+            vgcx_set_fog(VGCX_FOG_NONE, 0.0f, 1.0f, 0.5f, 50.0f, (VgcxColor){0,0,0,255});
+            vgcx_load_tex_obj(&tex_cmpr, VGCX_TEXMAP0);
             draw_cube(0.85f);
         }
 
@@ -291,48 +291,48 @@ int main(void) {
         {
             VgxMtx34 mv;
             mtx34_rot_y_trans(mv, sinf(angle) * 0.35f, 0.0f, 0.85f, -5.8f);
-            vgx_load_pos_mtx_imm(mv, VGX_PNMTX0);
-            vgx_set_current_mtx(VGX_PNMTX0);
-            vgx_set_chan_ctrl(VGX_COLOR0A0, false, VGX_SRC_REG, VGX_SRC_VTX, 0, VGX_DF_NONE, VGX_AF_NONE);
-            vgx_set_num_tev_stages(1);
-            vgx_set_tev_order(VGX_TEVSTAGE0, VGX_TEXCOORD_NULL, VGX_TEXMAP_NULL, VGX_COLOR0A0);
-            vgx_set_tev_op(VGX_TEVSTAGE0, VGX_PASSCLR);
-            vgx_set_cull_mode(VGX_CULL_NONE);
+            vgcx_load_pos_mtx_imm(mv, VGCX_PNMTX0);
+            vgcx_set_current_mtx(VGCX_PNMTX0);
+            vgcx_set_chan_ctrl(VGCX_COLOR0A0, false, VGCX_SRC_REG, VGCX_SRC_VTX, 0, VGCX_DF_NONE, VGCX_AF_NONE);
+            vgcx_set_num_tev_stages(1);
+            vgcx_set_tev_order(VGCX_TEVSTAGE0, VGCX_TEXCOORD_NULL, VGCX_TEXMAP_NULL, VGCX_COLOR0A0);
+            vgcx_set_tev_op(VGCX_TEVSTAGE0, VGCX_PASSCLR);
+            vgcx_set_cull_mode(VGCX_CULL_NONE);
 
-            vgx_clear_vtx_desc();
-            vgx_set_vtx_desc(VGX_VA_POS,  VGX_DIRECT);
-            vgx_set_vtx_desc(VGX_VA_CLR0, VGX_DIRECT);
-            vgx_set_vtx_desc(VGX_VA_TEX0, VGX_DIRECT);
-            vgx_set_vtx_attr_fmt(VGX_VTXFMT0, VGX_VA_POS,  VGX_POS_XYZ,  VGX_S16,   8);
-            vgx_set_vtx_attr_fmt(VGX_VTXFMT0, VGX_VA_CLR0, VGX_CLR_RGBA, VGX_RGBA8, 0);
-            vgx_set_vtx_attr_fmt(VGX_VTXFMT0, VGX_VA_TEX0, VGX_TEX_ST,   VGX_U16,   8);
-            vgx_call_display_list(g_dl_quad, sizeof(g_dl_quad));
+            vgcx_clear_vtx_desc();
+            vgcx_set_vtx_desc(VGCX_VA_POS,  VGCX_DIRECT);
+            vgcx_set_vtx_desc(VGCX_VA_CLR0, VGCX_DIRECT);
+            vgcx_set_vtx_desc(VGCX_VA_TEX0, VGCX_DIRECT);
+            vgcx_set_vtx_attr_fmt(VGCX_VTXFMT0, VGCX_VA_POS,  VGCX_POS_XYZ,  VGCX_S16,   8);
+            vgcx_set_vtx_attr_fmt(VGCX_VTXFMT0, VGCX_VA_CLR0, VGCX_CLR_RGBA, VGCX_RGBA8, 0);
+            vgcx_set_vtx_attr_fmt(VGCX_VTXFMT0, VGCX_VA_TEX0, VGCX_TEX_ST,   VGCX_U16,   8);
+            vgcx_call_display_list(g_dl_quad, sizeof(g_dl_quad));
         }
 
         /* 3. Standard Tier (3 TEV stages) + C8 Paletted Texture + Alpha Compare Cutout */
         {
             VgxMtx34 mv;
             mtx34_trans(mv, 2.5f, 0.85f, -5.8f);
-            vgx_load_pos_mtx_imm(mv, VGX_PNMTX0);
-            vgx_set_current_mtx(VGX_PNMTX0);
-            vgx_set_num_chans(1);
-            vgx_set_chan_ctrl(VGX_COLOR0A0, false, VGX_SRC_REG, VGX_SRC_VTX, 0, VGX_DF_NONE, VGX_AF_NONE);
-            vgx_set_num_tex_gens(1);
-            vgx_set_num_tev_stages(3);
-            vgx_set_tev_order(VGX_TEVSTAGE0, VGX_TEXCOORD0, VGX_TEXMAP0, VGX_COLOR0A0);
-            vgx_set_tev_op(VGX_TEVSTAGE0, VGX_REPLACE);
-            vgx_set_tev_order(VGX_TEVSTAGE1, VGX_TEXCOORD_NULL, VGX_TEXMAP_NULL, VGX_COLOR0A0);
-            vgx_set_tev_kcolor(VGX_KCOLOR0, (VgxColor){ 235, 245, 255, 255 });
-            vgx_set_tev_kcolor_sel(VGX_TEVSTAGE1, VGX_TEV_KCSEL_K0);
-            vgx_set_tev_color_in(VGX_TEVSTAGE1, VGX_CC_ZERO, VGX_CC_CPREV, VGX_CC_KONST, VGX_CC_ZERO);
-            vgx_set_tev_color_op(VGX_TEVSTAGE1, VGX_TEV_ADD, VGX_TB_ZERO, VGX_CS_SCALE_1, true, VGX_TEVPREV);
-            vgx_set_tev_alpha_in(VGX_TEVSTAGE1, VGX_CA_ZERO, VGX_CA_ZERO, VGX_CA_ZERO, VGX_CA_APREV);
-            vgx_set_tev_alpha_op(VGX_TEVSTAGE1, VGX_TEV_ADD, VGX_TB_ZERO, VGX_CS_SCALE_1, true, VGX_TEVPREV);
-            vgx_set_tev_order(VGX_TEVSTAGE2, VGX_TEXCOORD_NULL, VGX_TEXMAP_NULL, VGX_COLOR0A0);
-            vgx_set_tev_op(VGX_TEVSTAGE2, VGX_PASSCLR);
+            vgcx_load_pos_mtx_imm(mv, VGCX_PNMTX0);
+            vgcx_set_current_mtx(VGCX_PNMTX0);
+            vgcx_set_num_chans(1);
+            vgcx_set_chan_ctrl(VGCX_COLOR0A0, false, VGCX_SRC_REG, VGCX_SRC_VTX, 0, VGCX_DF_NONE, VGCX_AF_NONE);
+            vgcx_set_num_tex_gens(1);
+            vgcx_set_num_tev_stages(3);
+            vgcx_set_tev_order(VGCX_TEVSTAGE0, VGCX_TEXCOORD0, VGCX_TEXMAP0, VGCX_COLOR0A0);
+            vgcx_set_tev_op(VGCX_TEVSTAGE0, VGCX_REPLACE);
+            vgcx_set_tev_order(VGCX_TEVSTAGE1, VGCX_TEXCOORD_NULL, VGCX_TEXMAP_NULL, VGCX_COLOR0A0);
+            vgcx_set_tev_kcolor(VGCX_KCOLOR0, (VgcxColor){ 235, 245, 255, 255 });
+            vgcx_set_tev_kcolor_sel(VGCX_TEVSTAGE1, VGCX_TEV_KCSEL_K0);
+            vgcx_set_tev_color_in(VGCX_TEVSTAGE1, VGCX_CC_ZERO, VGCX_CC_CPREV, VGCX_CC_KONST, VGCX_CC_ZERO);
+            vgcx_set_tev_color_op(VGCX_TEVSTAGE1, VGCX_TEV_ADD, VGCX_TB_ZERO, VGCX_CS_SCALE_1, true, VGCX_TEVPREV);
+            vgcx_set_tev_alpha_in(VGCX_TEVSTAGE1, VGCX_CA_ZERO, VGCX_CA_ZERO, VGCX_CA_ZERO, VGCX_CA_APREV);
+            vgcx_set_tev_alpha_op(VGCX_TEVSTAGE1, VGCX_TEV_ADD, VGCX_TB_ZERO, VGCX_CS_SCALE_1, true, VGCX_TEVPREV);
+            vgcx_set_tev_order(VGCX_TEVSTAGE2, VGCX_TEXCOORD_NULL, VGCX_TEXMAP_NULL, VGCX_COLOR0A0);
+            vgcx_set_tev_op(VGCX_TEVSTAGE2, VGCX_PASSCLR);
 
-            vgx_set_alpha_compare(VGX_GREATER, 128, VGX_AOP_AND, VGX_ALWAYS, 0);
-            vgx_load_tex_obj(&tex_c8, VGX_TEXMAP0);
+            vgcx_set_alpha_compare(VGCX_GREATER, 128, VGCX_AOP_AND, VGCX_ALWAYS, 0);
+            vgcx_load_tex_obj(&tex_c8, VGCX_TEXMAP0);
 
             GXBegin(GX_QUADS, GX_VTXFMT0, 4);
             GXPosition3f32(-0.9f, -0.9f, 0.0f); GXColor4u8(255, 255, 255, 255); GXTexCoord2f32(0, 1);
@@ -340,27 +340,27 @@ int main(void) {
             GXPosition3f32( 0.9f,  0.9f, 0.0f); GXColor4u8(255, 255, 255, 255); GXTexCoord2f32(1, 0);
             GXPosition3f32( 0.9f, -0.9f, 0.0f); GXColor4u8(255, 255, 255, 255); GXTexCoord2f32(1, 1);
             GXEnd();
-            vgx_set_alpha_compare(VGX_ALWAYS, 0, VGX_AOP_AND, VGX_ALWAYS, 0);
+            vgcx_set_alpha_compare(VGCX_ALWAYS, 0, VGCX_AOP_AND, VGCX_ALWAYS, 0);
         }
 
         /* 4. Full Tier (5 TEV stages + R<->B Swap Table + Linear Fog) */
         {
             VgxMtx34 mv;
             mtx34_trans(mv, -2.5f, -1.1f, -6.2f);
-            vgx_load_pos_mtx_imm(mv, VGX_PNMTX0);
-            vgx_set_current_mtx(VGX_PNMTX0);
-            vgx_set_num_tev_stages(5);
-            vgx_set_tev_swap_mode_table(VGX_TEV_SWAP1, VGX_CH_BLUE, VGX_CH_GREEN, VGX_CH_RED, VGX_CH_ALPHA);
-            vgx_set_tev_swap_mode(VGX_TEVSTAGE0, VGX_TEV_SWAP0, VGX_TEV_SWAP1);
-            vgx_set_tev_order(VGX_TEVSTAGE0, VGX_TEXCOORD0, VGX_TEXMAP0, VGX_COLOR0A0);
-            vgx_set_tev_op(VGX_TEVSTAGE0, VGX_REPLACE);
+            vgcx_load_pos_mtx_imm(mv, VGCX_PNMTX0);
+            vgcx_set_current_mtx(VGCX_PNMTX0);
+            vgcx_set_num_tev_stages(5);
+            vgcx_set_tev_swap_mode_table(VGCX_TEV_SWAP1, VGCX_CH_BLUE, VGCX_CH_GREEN, VGCX_CH_RED, VGCX_CH_ALPHA);
+            vgcx_set_tev_swap_mode(VGCX_TEVSTAGE0, VGCX_TEV_SWAP0, VGCX_TEV_SWAP1);
+            vgcx_set_tev_order(VGCX_TEVSTAGE0, VGCX_TEXCOORD0, VGCX_TEXMAP0, VGCX_COLOR0A0);
+            vgcx_set_tev_op(VGCX_TEVSTAGE0, VGCX_REPLACE);
             for (int s = 1; s < 5; ++s) {
-                vgx_set_tev_swap_mode((VgxTevStageID)s, VGX_TEV_SWAP0, VGX_TEV_SWAP0);
-                vgx_set_tev_order((VgxTevStageID)s, VGX_TEXCOORD_NULL, VGX_TEXMAP_NULL, VGX_COLOR0A0);
-                vgx_set_tev_op((VgxTevStageID)s, VGX_PASSCLR);
+                vgcx_set_tev_swap_mode((VgcxTevStageID)s, VGCX_TEV_SWAP0, VGCX_TEV_SWAP0);
+                vgcx_set_tev_order((VgcxTevStageID)s, VGCX_TEXCOORD_NULL, VGCX_TEXMAP_NULL, VGCX_COLOR0A0);
+                vgcx_set_tev_op((VgcxTevStageID)s, VGCX_PASSCLR);
             }
-            vgx_set_fog(VGX_FOG_PERSP_LIN, 4.0f, 10.0f, 0.5f, 50.0f, (VgxColor){ 120, 180, 240, 255 });
-            vgx_load_tex_obj(&tex_cmpr, VGX_TEXMAP0);
+            vgcx_set_fog(VGCX_FOG_PERSP_LIN, 4.0f, 10.0f, 0.5f, 50.0f, (VgcxColor){ 120, 180, 240, 255 });
+            vgcx_load_tex_obj(&tex_cmpr, VGCX_TEXMAP0);
 
             GXBegin(GX_QUADS, GX_VTXFMT0, 4);
             GXPosition3f32(-0.85f, -0.75f, 0.0f); GXColor4u8(255, 255, 255, 255); GXTexCoord2f32(0, 1);
@@ -368,20 +368,20 @@ int main(void) {
             GXPosition3f32( 0.85f,  0.75f, 0.0f); GXColor4u8(255, 255, 255, 255); GXTexCoord2f32(1, 0);
             GXPosition3f32( 0.85f, -0.75f, 0.0f); GXColor4u8(255, 255, 255, 255); GXTexCoord2f32(1, 1);
             GXEnd();
-            vgx_set_tev_swap_mode(VGX_TEVSTAGE0, VGX_TEV_SWAP0, VGX_TEV_SWAP0);
-            vgx_set_fog(VGX_FOG_NONE, 0.0f, 1.0f, 0.5f, 50.0f, (VgxColor){0,0,0,255});
+            vgcx_set_tev_swap_mode(VGCX_TEVSTAGE0, VGCX_TEV_SWAP0, VGCX_TEV_SWAP0);
+            vgcx_set_fog(VGCX_FOG_NONE, 0.0f, 1.0f, 0.5f, 50.0f, (VgcxColor){0,0,0,255});
         }
 
         /* 5. Zero-Stall EFB Subtarget Quad (displays Pass A's live rotating cube!) */
         {
             VgxMtx34 mv;
             mtx34_trans(mv, 0.0f, -1.1f, -5.8f);
-            vgx_load_pos_mtx_imm(mv, VGX_PNMTX0);
-            vgx_set_current_mtx(VGX_PNMTX0);
-            vgx_set_num_tev_stages(1);
-            vgx_set_tev_order(VGX_TEVSTAGE0, VGX_TEXCOORD0, VGX_TEXMAP0, VGX_COLOR0A0);
-            vgx_set_tev_op(VGX_TEVSTAGE0, VGX_REPLACE);
-            vgx_load_tex_obj(&tex_sub, VGX_TEXMAP0);
+            vgcx_load_pos_mtx_imm(mv, VGCX_PNMTX0);
+            vgcx_set_current_mtx(VGCX_PNMTX0);
+            vgcx_set_num_tev_stages(1);
+            vgcx_set_tev_order(VGCX_TEVSTAGE0, VGCX_TEXCOORD0, VGCX_TEXMAP0, VGCX_COLOR0A0);
+            vgcx_set_tev_op(VGCX_TEVSTAGE0, VGCX_REPLACE);
+            vgcx_load_tex_obj(&tex_sub, VGCX_TEXMAP0);
 
             GXBegin(GX_QUADS, GX_VTXFMT0, 4);
             GXPosition3f32(-0.85f, -0.75f, 0.0f); GXColor4u8(255, 255, 255, 255); GXTexCoord2f32(0, 1);
@@ -395,11 +395,11 @@ int main(void) {
         {
             VgxMtx34 mv;
             mtx34_trans(mv, 2.5f, -1.1f, -5.8f);
-            vgx_load_pos_mtx_imm(mv, VGX_PNMTX0);
-            vgx_set_current_mtx(VGX_PNMTX0);
-            vgx_set_num_tev_stages(1);
-            vgx_set_tev_order(VGX_TEVSTAGE0, VGX_TEXCOORD_NULL, VGX_TEXMAP_NULL, VGX_COLOR0A0);
-            vgx_set_tev_op(VGX_TEVSTAGE0, VGX_PASSCLR);
+            vgcx_load_pos_mtx_imm(mv, VGCX_PNMTX0);
+            vgcx_set_current_mtx(VGCX_PNMTX0);
+            vgcx_set_num_tev_stages(1);
+            vgcx_set_tev_order(VGCX_TEVSTAGE0, VGCX_TEXCOORD_NULL, VGCX_TEXMAP_NULL, VGCX_COLOR0A0);
+            vgcx_set_tev_op(VGCX_TEVSTAGE0, VGCX_PASSCLR);
 
             /* Step 6a: Dark teal closer quad at z = +0.5 */
             GXBegin(GX_QUADS, GX_VTXFMT0, 4);
@@ -410,21 +410,21 @@ int main(void) {
             GXEnd();
 
             /* Step 6b: Z8 depth-erase quad writing depth = 1.0 (far) with color write off */
-            vgx_set_color_update(false);
-            vgx_set_alpha_update(false);
-            vgx_set_z_mode(true, VGX_ALWAYS, true);
-            vgx_set_z_texture(VGX_ZT_REPLACE, VGX_TF_Z8, 0);
-            vgx_load_tex_obj(&tex_z8, VGX_TEXMAP0);
+            vgcx_set_color_update(false);
+            vgcx_set_alpha_update(false);
+            vgcx_set_z_mode(true, VGCX_ALWAYS, true);
+            vgcx_set_z_texture(VGCX_ZT_REPLACE, VGCX_TF_Z8, 0);
+            vgcx_load_tex_obj(&tex_z8, VGCX_TEXMAP0);
             GXBegin(GX_QUADS, GX_VTXFMT0, 4);
             GXPosition3f32(-0.85f, -0.75f, 0.0f); GXColor4u8(0, 0, 0, 255); GXTexCoord2f32(0, 1);
             GXPosition3f32(-0.85f,  0.75f, 0.0f); GXColor4u8(0, 0, 0, 255); GXTexCoord2f32(0, 0);
             GXPosition3f32( 0.85f,  0.75f, 0.0f); GXColor4u8(0, 0, 0, 255); GXTexCoord2f32(1, 0);
             GXPosition3f32( 0.85f, -0.75f, 0.0f); GXColor4u8(0, 0, 0, 255); GXTexCoord2f32(1, 1);
             GXEnd();
-            vgx_set_z_texture(VGX_ZT_DISABLE, VGX_TF_Z8, 0);
-            vgx_set_color_update(true);
-            vgx_set_alpha_update(true);
-            vgx_set_z_mode(true, VGX_LEQUAL, true);
+            vgcx_set_z_texture(VGCX_ZT_DISABLE, VGCX_TF_Z8, 0);
+            vgcx_set_color_update(true);
+            vgcx_set_alpha_update(true);
+            vgcx_set_z_mode(true, VGCX_LEQUAL, true);
 
             /* Step 6c: Bright magenta diamond at z = -0.2 (farther than Step 6a, ONLY visible if Z8 erase worked!) */
             GXBegin(GX_QUADS, GX_VTXFMT0, 4);
@@ -436,8 +436,8 @@ int main(void) {
         }
 
         /* HUD overlay using VitaGXM's built-in 2D font */
-        VgxStats xs;
-        vgx_get_stats(&xs);
+        VgcxStats xs;
+        vgcx_get_stats(&xs);
         VgxmStats ms;
         vgxm_get_stats(&ms);
 
@@ -445,7 +445,7 @@ int main(void) {
         vgxm_2d_rect(12.0f, 10.0f, 936.0f, 44.0f, 0xB80A0E18u);
         char hud[160];
         snprintf(hud, sizeof(hud),
-                 "VITAGX v1.0.0 HW SELFTEST  |  DRAWS:%u (F:%u S:%u U:%u)  DL_HIT:%u  TEX_HIT:%u  PIPES:%u  ERR:%u",
+                 "VITAGCX v1.0.0 HW SELFTEST  |  DRAWS:%u (F:%u S:%u U:%u)  DL_HIT:%u  TEX_HIT:%u  PIPES:%u  ERR:%u",
                  xs.draws_total, xs.draws_fast_tier, xs.draws_std_tier, xs.draws_full_tier,
                  xs.dl_cache_hits, xs.tex_cache_hits, xs.pipeline_cache_size, g_vgxm_errors);
         vgxm_2d_text(22.0f, 22.0f, 1.5f, g_vgxm_errors ? 0xFF4040FFu : 0xFF80FFB0u, hud);
@@ -453,7 +453,7 @@ int main(void) {
         vgxm_2d_text(40.0f,  512.0f, 1.25f, 0xFFE0E0E0u, "BOT: [4] 5-TEV SWAP+FOG  [5] EFB SUBTARGET  [6] Z8 DEPTH ERASE  |  START=EXIT");
         vgxm_2d_end();
 
-        vgx_end_frame();
+        vgcx_end_frame();
         vgxm_end_frame();
 
         frame++;
@@ -490,7 +490,7 @@ int main(void) {
         }
     }
 
-    vgx_shutdown();
+    vgcx_shutdown();
     vgxm_shutdown();
     sceKernelExitProcess(0);
     return 0;

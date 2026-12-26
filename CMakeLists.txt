@@ -5,42 +5,42 @@ if(DEFINED ENV{VITASDK} AND NOT DEFINED CMAKE_TOOLCHAIN_FILE)
     set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake" CACHE PATH "VitaSDK toolchain file")
 endif()
 
-project(VitaGX VERSION 1.1.0 LANGUAGES C)
+project(VitaGCX VERSION 1.1.0 LANGUAGES C)
 
 if(NOT VITA)
-    message(FATAL_ERROR "VitaGX requires the PS Vita (VitaSDK) toolchain")
+    message(FATAL_ERROR "VitaGCX requires the PS Vita (VitaSDK) toolchain")
 endif()
 
-string(COMPARE EQUAL "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_SOURCE_DIR}" VITAGX_IS_TOP_LEVEL)
+string(COMPARE EQUAL "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_SOURCE_DIR}" VITAGCX_IS_TOP_LEVEL)
 
-option(VITAGX_BUILD_EXAMPLES "Build VitaGX PS Vita example/self-test VPKs" OFF)
-set(VITAGX_VITAGXM_DIR "" CACHE PATH "Optional path to local VitaGXM source checkout if not installed in VitaSDK")
+option(VITAGCX_BUILD_EXAMPLES "Build VitaGCX PS Vita example/self-test VPKs" OFF)
+set(VITAGCX_VITAGXM_DIR "" CACHE PATH "Optional path to local VitaGXM source checkout if not installed in VitaSDK")
 
 if(NOT TARGET VitaGXM::VitaGXM)
-    if(VITAGX_VITAGXM_DIR)
-        add_subdirectory("${VITAGX_VITAGXM_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/_vitagxm" EXCLUDE_FROM_ALL)
+    if(VITAGCX_VITAGXM_DIR)
+        add_subdirectory("${VITAGCX_VITAGXM_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/_vitagxm" EXCLUDE_FROM_ALL)
     else()
         find_package(VitaGXM REQUIRED)
     endif()
 endif()
 
-add_library(VitaGX STATIC
-    src/vgx_context.c
-    src/vgx_state.c
-    src/vgx_tex.c
-    src/vgx_dl.c
-    src/vgx_shadergen.c
-    src/vgx_render.c
+add_library(VitaGCX STATIC
+    src/vgcx_context.c
+    src/vgcx_state.c
+    src/vgcx_tex.c
+    src/vgcx_dl.c
+    src/vgcx_shadergen.c
+    src/vgcx_render.c
 )
-add_library(VitaGX::VitaGX ALIAS VitaGX)
+add_library(VitaGCX::VitaGCX ALIAS VitaGCX)
 
-set_target_properties(VitaGX PROPERTIES
+set_target_properties(VitaGCX PROPERTIES
     C_STANDARD 11
     C_STANDARD_REQUIRED ON
     C_EXTENSIONS OFF
 )
 
-target_include_directories(VitaGX
+target_include_directories(VitaGCX
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
@@ -48,13 +48,13 @@ target_include_directories(VitaGX
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_compile_options(VitaGX PRIVATE
+target_compile_options(VitaGCX PRIVATE
     -Wall -Wextra -Wno-unused-parameter
     -ffunction-sections -fdata-sections
     -mcpu=cortex-a9 -mfpu=neon
 )
 
-target_link_libraries(VitaGX PUBLIC
+target_link_libraries(VitaGCX PUBLIC
     VitaGXM::VitaGXM
     m
 )
@@ -62,41 +62,41 @@ target_link_libraries(VitaGX PUBLIC
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-install(TARGETS VitaGX
-    EXPORT VitaGXTargets
+install(TARGETS VitaGCX
+    EXPORT VitaGCXTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
-install(DIRECTORY include/vitagx DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(EXPORT VitaGXTargets
-    FILE VitaGXTargets.cmake
-    NAMESPACE VitaGX::
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/VitaGX
+install(DIRECTORY include/vitagcx DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(EXPORT VitaGCXTargets
+    FILE VitaGCXTargets.cmake
+    NAMESPACE VitaGCX::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/VitaGCX
 )
 configure_package_config_file(
-    cmake/VitaGXConfig.cmake.in
-    "${CMAKE_CURRENT_BINARY_DIR}/VitaGXConfig.cmake"
-    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/VitaGX
+    cmake/VitaGCXConfig.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/VitaGCXConfig.cmake"
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/VitaGCX
 )
 write_basic_package_version_file(
-    "${CMAKE_CURRENT_BINARY_DIR}/VitaGXConfigVersion.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/VitaGCXConfigVersion.cmake"
     VERSION ${PROJECT_VERSION}
     COMPATIBILITY SameMajorVersion
 )
 install(FILES
-    "${CMAKE_CURRENT_BINARY_DIR}/VitaGXConfig.cmake"
-    "${CMAKE_CURRENT_BINARY_DIR}/VitaGXConfigVersion.cmake"
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/VitaGX
+    "${CMAKE_CURRENT_BINARY_DIR}/VitaGCXConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/VitaGCXConfigVersion.cmake"
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/VitaGCX
 )
 configure_file(
-    cmake/vitagx.pc.in
-    "${CMAKE_CURRENT_BINARY_DIR}/vitagx.pc"
+    cmake/vitagcx.pc.in
+    "${CMAKE_CURRENT_BINARY_DIR}/vitagcx.pc"
     @ONLY
 )
 install(FILES
-    "${CMAKE_CURRENT_BINARY_DIR}/vitagx.pc"
+    "${CMAKE_CURRENT_BINARY_DIR}/vitagcx.pc"
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
 )
 
-if(VITAGX_BUILD_EXAMPLES AND VITAGX_IS_TOP_LEVEL)
+if(VITAGCX_BUILD_EXAMPLES AND VITAGCX_IS_TOP_LEVEL)
     add_subdirectory(examples/01_gx_selftest)
 endif()

@@ -1,0 +1,137 @@
+/* SPDX-License-Identifier: MIT */
+/* VitaGCX Standard Tier Vertex Shader (2 color channels, 4 lights, 4 texgens, fog) */
+
+static float eval_fog(float4 fp, float view_z) {
+    if (fp.x < 0.5f) return 0.0f;
+    float d = (fp.w > 0.5f) ? view_z : -view_z;
+    float t = saturate((d - fp.y) * fp.z);
+    if (fp.x < 1.5f) return t;
+    if (fp.x < 2.5f) return 1.0f - exp2(-8.0f * t);
+    if (fp.x < 3.5f) return 1.0f - exp2(-8.0f * t * t);
+    if (fp.x < 4.5f) return exp2(-8.0f * (1.0f - t));
+    float u = 1.0f - t;
+    return exp2(-8.0f * u * u);
+}
+
+static float2 gen_uv4(float4 cfg, float4 r0, float4 r1, float4 r2,
+                      float3 pos, float3 nrm, float4 uv01, float4 uv23) {
+    float4 src = float4(uv01.xy, 1.0f, 1.0f);
+    if (cfg.x > 4.5f)      src = float4(nrm, 1.0f);
+    else if (cfg.x > 3.5f) src = float4(pos, 1.0f);
+    else if (cfg.x > 2.5f) src = float4(uv23.zw, 1.0f, 1.0f);
+    else if (cfg.x > 1.5f) src = float4(uv23.xy, 1.0f, 1.0f);
+    else if (cfg.x > 0.5f) src = float4(uv01.zw, 1.0f, 1.0f);
+    float s = dot(r0, src);
+    float t = dot(r1, src);
+    if (cfg.y > 0.5f) {
+        float q = dot(r2, src);
+        if (abs(q) > 1e-5f) { s /= q; t /= q; }
+    }
+    return float2(s, t) * cfg.w;
+}
+
+static float3 eval_light(float3 vpos, float3 vnrm, float4 lpos, float4 ldir,
+                         float4 lcol, float4 lattn, float diff_fn) {
+    float3 lvec = lpos.xyz - vpos;
+    float dist = length(lvec);
+    float3 ld = (dist > 1e-5f) ? (lvec / dist) : float3(0.0f, 0.0f, 1.0f);
+    float ndl = dot(vnrm, ld);
+    float diff = (diff_fn > 1.5f) ? max(ndl, 0.0f) : ((diff_fn > 0.5f) ? ndl : 1.0f);
+    float attn = 1.0f;
+    if (lcol.a > 1.5f) {
+        /* Specular half-angle light */
+        float ndh = max(dot(vnrm, ldir.xyz), 0.0f);
+        float sp = (dot(vnrm, lpos.xyz) >= 0.0f) ? max(lattn.x + lattn.y * ndh, 0.0f) * ndh : 0.0f;
+        return lcol.rgb * sp;
+    } else if (lcol.a > 0.5f) {
+        float cos_a = max(dot(-ld, ldir.xyz), 0.0f);
+        float ang = max(lattn.x + lattn.y * cos_a, 0.0f);
+        float dden = max(lattn.z + lattn.w * dist, 1e-5f);
+        attn = ang / dden;
+    }
+    return lcol.rgb * (diff * attn);
+}
+
+void main(
+    float3 a_pos,
+    float3 a_nrm,
+    float4 a_col0,
+    float4 a_col1,
+    float4 a_uv01,
+    float4 a_uv23,
+    uniform float4 u_proj[4],
+    uniform float4 u_mv[3],
+    uniform float4 u_nrm_mtx[3],
+    uniform float4 u_chan_ctrl[4],
+    uniform float4 u_chan_mat[2],
+    uniform float4 u_chan_amb[2],
+    uniform float4 u_light_pos[4],
+    uniform float4 u_light_dir[4],
+    uniform float4 u_light_col[4],
+    uniform float4 u_light_attn[4],
+    uniform float4 u_texgen_cfg[4],
+    uniform float4 u_texmtx[12],
+    uniform float4 u_fog_params,
+    out float4 o_pos  : POSITION,
+    out float4 o_col0 : TEXCOORD0,
+    out float4 o_uv01 : TEXCOORD1,
+    out float  o_fog  : TEXCOORD2,
+    out float4 o_col1 : TEXCOORD3,
+    out float4 o_uv23 : TEXCOORD4
+) {
+    float4 p4 = float4(a_pos, 1.0f);
+    float4 vpos = float4(dot(u_mv[0], p4), dot(u_mv[1], p4), dot(u_mv[2], p4), 1.0f);
+    o_pos = float4(dot(u_proj[0], vpos), dot(u_proj[1], vpos), dot(u_proj[2], vpos), dot(u_proj[3], vpos));
+
+    float3 vnrm = float3(dot(u_nrm_mtx[0].xyz, a_nrm),
+                         dot(u_nrm_mtx[1].xyz, a_nrm),
+                         dot(u_nrm_mtx[2].xyz, a_nrm));
+    float nlen = length(vnrm);
+    if (nlen > 1e-6f) vnrm /= nlen;
+
+    /* Channel 0 */
+    float4 mat0 = float4(
+        (u_chan_ctrl[0].y > 0.5f) ? a_col0.rgb : u_chan_mat[0].rgb,
+        (u_chan_ctrl[1].y > 0.5f) ? a_col0.a   : u_chan_mat[0].a
+    );
+    if (u_chan_ctrl[0].x > 0.5f) {
+        float3 acc = (u_chan_ctrl[0].z > 0.5f) ? a_col0.rgb : u_chan_amb[0].rgb;
+        for (int i = 0; i < 4; ++i) {
+            if (u_light_pos[i].w > 0.5f) {
+                acc += eval_light(vpos.xyz, vnrm, u_light_pos[i], u_light_dir[i],
+                                  u_light_col[i], u_light_attn[i], u_chan_ctrl[0].w);
+            }
+        }
+        o_col0.rgb = saturate(acc) * mat0.rgb;
+    } else {
+        o_col0.rgb = mat0.rgb;
+    }
+    o_col0.a = mat0.a;
+
+    /* Channel 1 */
+    float4 mat1 = float4(
+        (u_chan_ctrl[2].y > 0.5f) ? a_col1.rgb : u_chan_mat[1].rgb,
+        (u_chan_ctrl[3].y > 0.5f) ? a_col1.a   : u_chan_mat[1].a
+    );
+    if (u_chan_ctrl[2].x > 0.5f) {
+        float3 acc = (u_chan_ctrl[2].z > 0.5f) ? a_col1.rgb : u_chan_amb[1].rgb;
+        for (int i = 0; i < 4; ++i) {
+            if (u_light_dir[i].w > 0.5f) {
+                acc += eval_light(vpos.xyz, vnrm, u_light_pos[i], u_light_dir[i],
+                                  u_light_col[i], u_light_attn[i], u_chan_ctrl[2].w);
+            }
+        }
+        o_col1.rgb = saturate(acc) * mat1.rgb;
+    } else {
+        o_col1.rgb = mat1.rgb;
+    }
+    o_col1.a = mat1.a;
+
+    float2 uv0 = gen_uv4(u_texgen_cfg[0], u_texmtx[0], u_texmtx[1],  u_texmtx[2],  a_pos, vnrm, a_uv01, a_uv23);
+    float2 uv1 = gen_uv4(u_texgen_cfg[1], u_texmtx[3], u_texmtx[4],  u_texmtx[5],  a_pos, vnrm, a_uv01, a_uv23);
+    float2 uv2 = gen_uv4(u_texgen_cfg[2], u_texmtx[6], u_texmtx[7],  u_texmtx[8],  a_pos, vnrm, a_uv01, a_uv23);
+    float2 uv3 = gen_uv4(u_texgen_cfg[3], u_texmtx[9], u_texmtx[10], u_texmtx[11], a_pos, vnrm, a_uv01, a_uv23);
+    o_uv01 = float4(uv0, uv1);
+    o_uv23 = float4(uv2, uv3);
+    o_fog  = eval_fog(u_fog_params, vpos.z);
+}
