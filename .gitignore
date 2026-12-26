@@ -1,0 +1,12 @@
+build/
+build-*/
+*.o
+*.obj
+*.a
+*.elf
+*.velf
+*.self
+*.vpk
+*.sfo
+__pycache__/
+.DS_Store

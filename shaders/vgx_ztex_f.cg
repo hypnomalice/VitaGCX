@@ -1,0 +1,35 @@
+/* SPDX-License-Identifier: MIT */
+/* VitaGX Dedicated Z-Texture Fragment Shader (GX_TF_Z8 / Z16 / Z24X8, REPLACE & ADD).
+ * Isolated into its own fragment shader so normal TEV shaders keep 100% SGX543 Early-Z/HSR. */
+
+void main(
+    float4 v_col0 : TEXCOORD0,
+    float4 v_uv01 : TEXCOORD1,
+    float  v_fog  : TEXCOORD2,
+    float4 v_pos  : WPOS,
+    uniform sampler2D u_tex0 : TEXUNIT0,
+    uniform float4 u_ztex_cfg,      /* x=op(1=ADD,2=REPLACE), y=fmt(0=Z8,1=Z16,2=Z24X8), z=bias, w=dst_alpha(-1=off) */
+    uniform float4 u_tev_reg_init,  /* fallback color if needed */
+    out float4 o_color : COLOR,
+    out float  o_depth : DEPTH
+) {
+    float4 s = tex2D(u_tex0, v_uv01.xy);
+    float ztex = s.r;
+    if (u_ztex_cfg.y > 1.5f) {
+        /* Z24X8: R=hi, G=mid, B=lo */
+        ztex = (s.r * 65536.0f + s.g * 256.0f + s.b) / 65793.0f;
+    } else if (u_ztex_cfg.y > 0.5f) {
+        /* Z16: R=hi, G=lo */
+        ztex = (s.r * 256.0f + s.g) / 257.0f;
+    }
+    float zout = ztex + u_ztex_cfg.z;
+    if (u_ztex_cfg.x < 1.5f) {
+        /* VGX_ZT_ADD */
+        zout += v_pos.z;
+    }
+    o_depth = saturate(zout);
+    o_color = v_col0;
+    if (u_ztex_cfg.w >= 0.0f) {
+        o_color.a = u_ztex_cfg.w;
+    }
+}

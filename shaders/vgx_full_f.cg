@@ -1,0 +1,177 @@
+/* SPDX-License-Identifier: MIT */
+/* VitaGX Full Tier Fragment Shader (up to 8 TEV stages, swap tables, compare ops, alpha compare, fog) */
+
+static bool eval_cmp(float cmp, float a, float refv) {
+    if (cmp < 0.5f) return false;
+    if (cmp < 1.5f) return a <  refv - 0.0019f;
+    if (cmp < 2.5f) return abs(a - refv) < 0.002f;
+    if (cmp < 3.5f) return a <= refv + 0.0019f;
+    if (cmp < 4.5f) return a >  refv + 0.0019f;
+    if (cmp < 5.5f) return abs(a - refv) >= 0.002f;
+    if (cmp < 6.5f) return a >= refv - 0.0019f;
+    return true;
+}
+
+static float pick_chan(float4 c, float ch) {
+    if (ch < 0.5f) return c.r;
+    if (ch < 1.5f) return c.g;
+    if (ch < 2.5f) return c.b;
+    return c.a;
+}
+
+static float4 apply_swap(float4 c, float4 sw) {
+    return float4(pick_chan(c, sw.x), pick_chan(c, sw.y), pick_chan(c, sw.z), pick_chan(c, sw.w));
+}
+
+static float3 sel_c(float id, float4 r0, float4 r1, float4 r2, float4 r3,
+                    float4 tex, float4 ras, float4 kon) {
+    if (id <  0.5f) return r0.rgb;
+    if (id <  1.5f) return r0.aaa;
+    if (id <  2.5f) return r1.rgb;
+    if (id <  3.5f) return r1.aaa;
+    if (id <  4.5f) return r2.rgb;
+    if (id <  5.5f) return r2.aaa;
+    if (id <  6.5f) return r3.rgb;
+    if (id <  7.5f) return r3.aaa;
+    if (id <  8.5f) return tex.rgb;
+    if (id <  9.5f) return tex.aaa;
+    if (id < 10.5f) return ras.rgb;
+    if (id < 11.5f) return ras.aaa;
+    if (id < 12.5f) return float3(1.0f, 1.0f, 1.0f);
+    if (id < 13.5f) return float3(0.5f, 0.5f, 0.5f);
+    if (id < 14.5f) return kon.rgb;
+    return float3(0.0f, 0.0f, 0.0f);
+}
+
+static float sel_a(float id, float4 r0, float4 r1, float4 r2, float4 r3,
+                   float4 tex, float4 ras, float4 kon) {
+    if (id < 0.5f) return r0.a;
+    if (id < 1.5f) return r1.a;
+    if (id < 2.5f) return r2.a;
+    if (id < 3.5f) return r3.a;
+    if (id < 4.5f) return tex.a;
+    if (id < 5.5f) return ras.a;
+    if (id < 6.5f) return kon.a;
+    return 0.0f;
+}
+
+float4 main(
+    float4 v_col0 : TEXCOORD0,
+    float4 v_uv01 : TEXCOORD1,
+    float  v_fog  : TEXCOORD2,
+    float4 v_col1 : TEXCOORD3,
+    float4 v_uv23 : TEXCOORD4,
+    uniform sampler2D u_tex0 : TEXUNIT0,
+    uniform sampler2D u_tex1 : TEXUNIT1,
+    uniform sampler2D u_tex2 : TEXUNIT2,
+    uniform sampler2D u_tex3 : TEXUNIT3,
+    uniform float4 u_tev_meta,
+    uniform float4 u_tev_order[8],
+    uniform float4 u_tev_cin[8],
+    uniform float4 u_tev_cop[8],
+    uniform float4 u_tev_ain[8],
+    uniform float4 u_tev_aop[8],
+    uniform float4 u_tev_reg_init[4],
+    uniform float4 u_tev_kcolor[8],
+    uniform float4 u_tev_swap[4],
+    uniform float4 u_alpha_cfg,
+    uniform float4 u_fog_color
+) : COLOR {
+    float4 r0 = u_tev_reg_init[0];
+    float4 r1 = u_tev_reg_init[1];
+    float4 r2 = u_tev_reg_init[2];
+    float4 r3 = u_tev_reg_init[3];
+
+    for (int s = 0; s < 8; ++s) {
+        if ((float)s >= u_tev_meta.x) break;
+        float4 ord = u_tev_order[s];
+        float2 uv = (ord.y < 0.5f) ? v_uv01.xy :
+                    (ord.y < 1.5f) ? v_uv01.zw :
+                    (ord.y < 2.5f) ? v_uv23.xy : v_uv23.zw;
+        float4 tex = float4(1.0f, 1.0f, 1.0f, 1.0f);
+        if (ord.x >= -0.5f) {
+            if (ord.x < 0.5f)      tex = tex2D(u_tex0, uv);
+            else if (ord.x < 1.5f) tex = tex2D(u_tex1, uv);
+            else if (ord.x < 2.5f) tex = tex2D(u_tex2, uv);
+            else                   tex = tex2D(u_tex3, uv);
+        }
+        float4 ras = (ord.z < 0.5f) ? v_col0 :
+                     (ord.z < 1.5f) ? v_col1 : float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+        int sw_pack = (int)(ord.w + 0.5f);
+        int rsw = sw_pack / 4;
+        int tsw = sw_pack - rsw * 4;
+        if (rsw > 0 && rsw < 4) ras = apply_swap(ras, u_tev_swap[rsw]);
+        if (tsw > 0 && tsw < 4) tex = apply_swap(tex, u_tev_swap[tsw]);
+
+        float4 kon = u_tev_kcolor[s];
+
+        float3 ca = sel_c(u_tev_cin[s].x, r0, r1, r2, r3, tex, ras, kon);
+        float3 cb = sel_c(u_tev_cin[s].y, r0, r1, r2, r3, tex, ras, kon);
+        float3 cc = sel_c(u_tev_cin[s].z, r0, r1, r2, r3, tex, ras, kon);
+        float3 cd = sel_c(u_tev_cin[s].w, r0, r1, r2, r3, tex, ras, kon);
+
+        float3 cr;
+        if (u_tev_cop[s].x > 7.5f) {
+            float op = u_tev_cop[s].x;
+            float3 cmp_pass = float3(0.0f, 0.0f, 0.0f);
+            if (op < 8.5f)       cmp_pass = (ca.r > cb.r) ? float3(1.0f, 1.0f, 1.0f) : float3(0.0f, 0.0f, 0.0f);
+            else if (op < 9.5f)  cmp_pass = (abs(ca.r - cb.r) < 0.002f) ? float3(1.0f, 1.0f, 1.0f) : float3(0.0f, 0.0f, 0.0f);
+            else if (op < 14.5f) cmp_pass = step(cb, ca);
+            else                 cmp_pass = step(abs(ca - cb), float3(0.002f, 0.002f, 0.002f));
+            cr = cd + cc * cmp_pass;
+        } else {
+            cr = (cd + u_tev_cop[s].x * lerp(ca, cb, cc) + u_tev_cop[s].y) * u_tev_cop[s].z;
+        }
+        float creg = u_tev_cop[s].w;
+        if (creg < 3.5f) cr = saturate(cr);
+        else creg -= 4.0f;
+
+        float aa = sel_a(u_tev_ain[s].x, r0, r1, r2, r3, tex, ras, kon);
+        float ab = sel_a(u_tev_ain[s].y, r0, r1, r2, r3, tex, ras, kon);
+        float ac = sel_a(u_tev_ain[s].z, r0, r1, r2, r3, tex, ras, kon);
+        float ad = sel_a(u_tev_ain[s].w, r0, r1, r2, r3, tex, ras, kon);
+
+        float ar;
+        if (u_tev_aop[s].x > 7.5f) {
+            bool ap = (u_tev_aop[s].x < 14.5f) ? (aa > ab) : (abs(aa - ab) < 0.002f);
+            ar = ad + (ap ? ac : 0.0f);
+        } else {
+            ar = (ad + u_tev_aop[s].x * lerp(aa, ab, ac) + u_tev_aop[s].y) * u_tev_aop[s].z;
+        }
+        float areg = u_tev_aop[s].w;
+        if (areg < 3.5f) ar = saturate(ar);
+        else areg -= 4.0f;
+
+        if (creg < 0.5f) r0.rgb = cr;
+        else if (creg < 1.5f) r1.rgb = cr;
+        else if (creg < 2.5f) r2.rgb = cr;
+        else r3.rgb = cr;
+
+        if (areg < 0.5f) r0.a = ar;
+        else if (areg < 1.5f) r1.a = ar;
+        else if (areg < 2.5f) r2.a = ar;
+        else r3.a = ar;
+    }
+
+    float4 out_col = saturate(r0);
+
+    if (u_fog_color.a >= -0.5f) {
+        bool p0 = eval_cmp(u_alpha_cfg.x, out_col.a, u_alpha_cfg.y);
+        bool p1 = eval_cmp(u_alpha_cfg.z, out_col.a, u_alpha_cfg.w);
+        bool alpha_ok = true;
+        if (u_fog_color.a < 0.5f)      alpha_ok = p0 && p1;
+        else if (u_fog_color.a < 1.5f) alpha_ok = p0 || p1;
+        else if (u_fog_color.a < 2.5f) alpha_ok = (p0 != p1);
+        else                           alpha_ok = (p0 == p1);
+        if (!alpha_ok) discard;
+    }
+
+    if (u_tev_meta.y > 0.5f) {
+        out_col.rgb = lerp(out_col.rgb, u_fog_color.rgb, saturate(v_fog));
+    }
+    if (u_tev_meta.z > 0.5f) {
+        out_col.a = u_tev_meta.w;
+    }
+    return out_col;
+}

@@ -1,0 +1,65 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef VITAGX_TEX_H
+#define VITAGX_TEX_H
+
+#include "vitagx_types.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * Compute the exact GameCube/Wii tiled texture buffer size in bytes for `format`,
+ * `width` x `height`, and optional mipmap chain (power-of-two halving down to 1x1).
+ * Returns 0 if `format` is unsupported or dimensions are 0.
+ */
+size_t vgx_tex_buffer_size(VgxTexFmt format, uint32_t width, uint32_t height, bool mipmap);
+
+/** Compute the byte size of a single mip level (without chaining subsequent mips). */
+size_t vgx_tex_level_size(VgxTexFmt format, uint32_t width, uint32_t height);
+
+/** Return tile block dimensions (block_w x block_h) and bits-per-pixel for a GC texture format. */
+bool vgx_tex_format_info(VgxTexFmt format, uint32_t *out_block_w, uint32_t *out_block_h, uint32_t *out_bpp);
+
+/** Return true if `format` is a color-indexed (paletted) format: C4, C8, or C14X2. */
+bool vgx_tex_format_is_paletted(VgxTexFmt format);
+
+/** Return true if `format` is a Z-texture depth format (Z8, Z16, Z24X8). */
+bool vgx_tex_format_is_depth(VgxTexFmt format);
+
+/**
+ * Decode a big-endian GameCube/Wii TLUT (IA8, RGB565, or RGB5A3) into little-endian
+ * ABGR8888/RGBA8888 (R in low byte, A in high byte — native VitaGXM RGBA8 byte order).
+ */
+VgxResult vgx_tex_decode_tlut_rgba8(const void *tlut_data, VgxTlutFmt tlut_fmt,
+                                    uint32_t num_entries, uint32_t *out_rgba8);
+
+/**
+ * Decode a single level of any GameCube/Wii tiled texture format
+ * (I4, I8, IA4, IA8, RGB565, RGB5A3, RGBA8, C4, C8, C14X2, CMPR, Z8, Z16, Z24X8)
+ * into tightly packed linear RGBA8 (`width * height * 4` bytes, R,G,B,A byte order).
+ * For C4/C8/C14X2, `tlut_rgba8` and `tlut_entries` provide the decoded RGBA8 palette.
+ */
+VgxResult vgx_tex_decode_rgba8(const void *src_data, VgxTexFmt format,
+                               uint32_t width, uint32_t height,
+                               const uint32_t *tlut_rgba8, uint32_t tlut_entries,
+                               uint8_t *out_rgba8);
+
+/**
+ * Fast lossless transcoder from GameCube CMPR (8x8 macro-blocks of 4 big-endian DXT1
+ * sub-blocks with MSB-first 2-bit selectors) directly into SGX543/VitaGXM linear DXT1
+ * (`((w+3)/4) * ((h+3)/4) * 8` bytes). Saves 8x CDRAM over RGBA8 expansion.
+ */
+VgxResult vgx_tex_cmpr_to_dxt1(const void *cmpr_src, uint32_t width, uint32_t height,
+                               uint8_t *out_dxt1);
+
+/**
+ * Compute a fast 64-bit FNV-1a content hash over raw texture/TLUT bytes (used by cache keys).
+ */
+uint64_t vgx_tex_hash_bytes(const void *data, size_t bytes);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* VITAGX_TEX_H */

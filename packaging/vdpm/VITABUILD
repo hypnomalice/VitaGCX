@@ -1,0 +1,28 @@
+pkgname=vitagx
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Clean-room MIT-licensed GameCube/Wii GX translation library built on VitaGXM"
+arch=('vita')
+url="https://github.com/hypnomalice/VitaGX"
+license=('MIT')
+depends=('vitagxm')
+options=('staticlibs')
+source=("https://github.com/hypnomalice/VitaGX/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "VitaGX-${pkgver}"
+  mkdir -p build && cd build
+  cmake .. \
+    -DCMAKE_TOOLCHAIN_FILE="${VITASDK}/share/vita.toolchain.cmake" \
+    -DCMAKE_INSTALL_PREFIX="${prefix}" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DVITAGX_BUILD_EXAMPLES=OFF
+  make -j"$(nproc)"
+}
+
+package() {
+  cd "VitaGX-${pkgver}/build"
+  make DESTDIR="${pkgdir}" install
+  install -Dm644 ../LICENSE "${pkgdir}${prefix}/share/licenses/${pkgname}/LICENSE"
+}
