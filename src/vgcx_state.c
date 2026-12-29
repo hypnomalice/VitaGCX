@@ -8,13 +8,15 @@
 VgcxState g_vgcx;
 
 #ifndef VITAGCX_HOST_ONLY
-#define VGCX_MARK_SHADER_DIRTY() do { g_vgcx.shader_state_dirty = true; g_vgcx.pipe_state_dirty = true; } while (0)
+#define VGCX_MARK_SHADER_DIRTY() do { g_vgcx.shader_state_dirty = true; g_vgcx.pipe_state_dirty = true; g_vgcx.frag_u_dirty = true; } while (0)
 #define VGCX_MARK_PIPE_DIRTY()   do { g_vgcx.pipe_state_dirty = true; } while (0)
 #define VGCX_MARK_UDIRTY(bits)   do { g_vgcx.u_dirty |= (bits); } while (0)
+#define VGCX_MARK_FRAG_UDIRTY()  do { g_vgcx.frag_u_dirty = true; } while (0)
 #else
 #define VGCX_MARK_SHADER_DIRTY() ((void)0)
 #define VGCX_MARK_PIPE_DIRTY()   ((void)0)
 #define VGCX_MARK_UDIRTY(bits)   ((void)0)
+#define VGCX_MARK_FRAG_UDIRTY()  ((void)0)
 #endif
 
 static inline bool vgcx_blend_uses_src_alpha(VgcxBlendMode mode, VgcxBlendFactor sf, VgcxBlendFactor df) {
@@ -251,6 +253,14 @@ void vgcx_state_reset_defaults(VgcxState *st) {
     st->hw_state_valid     = false;
     st->last_bound_vbo     = NULL;
     memset(st->last_bound_tex, 0, sizeof(st->last_bound_tex));
+    st->last_frag_u_pipe   = NULL;
+    st->frag_u_dirty       = true;
+    st->proj_gen           = 1u;
+    for (uint32_t i = 0; i < VGCX_MAX_POS_MTX; ++i) {
+        st->pos_mtx_gen[i]  = 1u;
+        st->mvp_proj_gen[i] = 0u;
+        st->mvp_pos_gen[i]  = 0u;
+    }
     st->u_dirty            = VGCX_UDIRTY_ALL;
 #endif
 }
@@ -299,9 +309,13 @@ void vgcx_mtx_frustum(VgxMtx44 out, float top, float bottom, float left, float r
 
 void vgcx_set_projection(const VgxMtx44 mtx, VgcxProjectionType type) {
     if (!mtx) return;
+    if (g_vgcx.proj_type == type && memcmp(g_vgcx.proj_gx, mtx, sizeof(VgxMtx44)) == 0) return;
     memcpy(g_vgcx.proj_gx, mtx, sizeof(VgxMtx44));
     vgcx_convert_projection_to_gxm(mtx, g_vgcx.proj_gxm);
     g_vgcx.proj_type = type;
+#ifndef VITAGCX_HOST_ONLY
+    g_vgcx.proj_gen++;
+#endif
 }
 
 void vgcx_set_viewport(float left, float top, float wd, float ht, float nearz, float farz) {
@@ -345,6 +359,9 @@ void vgcx_load_pos_mtx_imm(const VgxMtx34 mtx, uint32_t idx) {
     uint32_t slot = idx / 3u;
     if (!mtx || slot >= VGCX_MAX_POS_MTX) return;
     memcpy(g_vgcx.pos_mtx[slot], mtx, sizeof(VgxMtx34));
+#ifndef VITAGCX_HOST_ONLY
+    g_vgcx.pos_mtx_gen[slot]++;
+#endif
     if (g_vgcx.texgen_pos_mtx_mask) VGCX_MARK_UDIRTY(VGCX_UDIRTY_TEXMTX);
 }
 
@@ -769,33 +786,55 @@ void vgcx_set_tev_alpha_op(VgcxTevStageID stage, VgcxTevOp op, VgcxTevBias bias,
 
 void vgcx_set_tev_color(VgcxTevRegID reg, VgcxColor color) {
     if ((uint32_t)reg >= VGCX_MAX_TEV_REGS) return;
-    g_vgcx.tev_reg[reg][0] = (float)color.r * (1.0f / 255.0f);
-    g_vgcx.tev_reg[reg][1] = (float)color.g * (1.0f / 255.0f);
-    g_vgcx.tev_reg[reg][2] = (float)color.b * (1.0f / 255.0f);
-    g_vgcx.tev_reg[reg][3] = (float)color.a * (1.0f / 255.0f);
+    float r = (float)color.r * (1.0f / 255.0f);
+    float g = (float)color.g * (1.0f / 255.0f);
+    float b = (float)color.b * (1.0f / 255.0f);
+    float a = (float)color.a * (1.0f / 255.0f);
+    if (g_vgcx.tev_reg[reg][0] == r && g_vgcx.tev_reg[reg][1] == g &&
+        g_vgcx.tev_reg[reg][2] == b && g_vgcx.tev_reg[reg][3] == a) return;
+    g_vgcx.tev_reg[reg][0] = r;
+    g_vgcx.tev_reg[reg][1] = g;
+    g_vgcx.tev_reg[reg][2] = b;
+    g_vgcx.tev_reg[reg][3] = a;
+    VGCX_MARK_FRAG_UDIRTY();
 }
 
 void vgcx_set_tev_color_s10(VgcxTevRegID reg, VgcxColorS10 color) {
     if ((uint32_t)reg >= VGCX_MAX_TEV_REGS) return;
-    g_vgcx.tev_reg[reg][0] = (float)color.r * (1.0f / 255.0f);
-    g_vgcx.tev_reg[reg][1] = (float)color.g * (1.0f / 255.0f);
-    g_vgcx.tev_reg[reg][2] = (float)color.b * (1.0f / 255.0f);
-    g_vgcx.tev_reg[reg][3] = (float)color.a * (1.0f / 255.0f);
+    float r = (float)color.r * (1.0f / 255.0f);
+    float g = (float)color.g * (1.0f / 255.0f);
+    float b = (float)color.b * (1.0f / 255.0f);
+    float a = (float)color.a * (1.0f / 255.0f);
+    if (g_vgcx.tev_reg[reg][0] == r && g_vgcx.tev_reg[reg][1] == g &&
+        g_vgcx.tev_reg[reg][2] == b && g_vgcx.tev_reg[reg][3] == a) return;
+    g_vgcx.tev_reg[reg][0] = r;
+    g_vgcx.tev_reg[reg][1] = g;
+    g_vgcx.tev_reg[reg][2] = b;
+    g_vgcx.tev_reg[reg][3] = a;
+    VGCX_MARK_FRAG_UDIRTY();
 }
 
 void vgcx_set_tev_kcolor(VgcxTevKColorID id, VgcxColor color) {
     if ((uint32_t)id >= VGCX_MAX_TEV_KCOLORS) return;
-    g_vgcx.tev_kcolor[id][0] = (float)color.r * (1.0f / 255.0f);
-    g_vgcx.tev_kcolor[id][1] = (float)color.g * (1.0f / 255.0f);
-    g_vgcx.tev_kcolor[id][2] = (float)color.b * (1.0f / 255.0f);
-    g_vgcx.tev_kcolor[id][3] = (float)color.a * (1.0f / 255.0f);
+    float r = (float)color.r * (1.0f / 255.0f);
+    float g = (float)color.g * (1.0f / 255.0f);
+    float b = (float)color.b * (1.0f / 255.0f);
+    float a = (float)color.a * (1.0f / 255.0f);
+    if (g_vgcx.tev_kcolor[id][0] == r && g_vgcx.tev_kcolor[id][1] == g &&
+        g_vgcx.tev_kcolor[id][2] == b && g_vgcx.tev_kcolor[id][3] == a) return;
+    g_vgcx.tev_kcolor[id][0] = r;
+    g_vgcx.tev_kcolor[id][1] = g;
+    g_vgcx.tev_kcolor[id][2] = b;
+    g_vgcx.tev_kcolor[id][3] = a;
     VGCX_MARK_UDIRTY(VGCX_UDIRTY_KCOL);
+    VGCX_MARK_FRAG_UDIRTY();
 }
 
 void vgcx_set_tev_kcolor_sel(VgcxTevStageID stage, VgcxTevKColorSel sel) {
     if ((uint32_t)stage < VGCX_MAX_TEV_STAGES && g_vgcx.tev[stage].kcolor_sel != sel) {
         g_vgcx.tev[stage].kcolor_sel = sel;
         VGCX_MARK_UDIRTY(VGCX_UDIRTY_KCOL);
+        VGCX_MARK_FRAG_UDIRTY();
     }
 }
 
@@ -803,6 +842,7 @@ void vgcx_set_tev_kalpha_sel(VgcxTevStageID stage, VgcxTevKAlphaSel sel) {
     if ((uint32_t)stage < VGCX_MAX_TEV_STAGES && g_vgcx.tev[stage].kalpha_sel != sel) {
         g_vgcx.tev[stage].kalpha_sel = sel;
         VGCX_MARK_UDIRTY(VGCX_UDIRTY_KCOL);
+        VGCX_MARK_FRAG_UDIRTY();
     }
 }
 
@@ -834,6 +874,10 @@ void vgcx_set_tev_swap_mode_table(VgcxTevSwapSel table, VgcxTevColorChan r, Vgcx
 
 void vgcx_set_alpha_compare(VgcxCompare comp0, uint8_t ref0, VgcxAlphaOp op,
                            VgcxCompare comp1, uint8_t ref1) {
+    if (g_vgcx.alpha_comp0 == comp0 && g_vgcx.alpha_ref0 == ref0 &&
+        g_vgcx.alpha_op == op && g_vgcx.alpha_comp1 == comp1 && g_vgcx.alpha_ref1 == ref1) {
+        return;
+    }
     if (g_vgcx.alpha_comp0 != comp0 || g_vgcx.alpha_op != op || g_vgcx.alpha_comp1 != comp1) {
         VGCX_MARK_SHADER_DIRTY();
     }
@@ -845,6 +889,7 @@ void vgcx_set_alpha_compare(VgcxCompare comp0, uint8_t ref0, VgcxAlphaOp op,
     g_vgcx.alpha_ref_f[0] = (float)ref0 * (1.0f / 255.0f);
     g_vgcx.alpha_ref_f[1] = (float)ref1 * (1.0f / 255.0f);
     VGCX_MARK_UDIRTY(VGCX_UDIRTY_ALPHA);
+    VGCX_MARK_FRAG_UDIRTY();
 }
 
 void vgcx_set_z_mode(bool compare_enable, VgcxCompare func, bool update_enable) {
@@ -858,10 +903,13 @@ void vgcx_set_z_comp_loc(bool before_tex) {
 }
 
 void vgcx_set_z_texture(VgcxZTexOp op, VgcxTexFmt fmt, uint32_t bias) {
+    uint32_t b24 = bias & 0x00FFFFFFu;
+    if (g_vgcx.ztex_op == op && g_vgcx.ztex_fmt == fmt && g_vgcx.ztex_bias == b24) return;
     if (g_vgcx.ztex_op != op) VGCX_MARK_SHADER_DIRTY();
     g_vgcx.ztex_op   = op;
     g_vgcx.ztex_fmt  = fmt;
-    g_vgcx.ztex_bias = bias & 0x00FFFFFFu;
+    g_vgcx.ztex_bias = b24;
+    VGCX_MARK_FRAG_UDIRTY();
 }
 
 void vgcx_set_blend_mode(VgcxBlendMode type, VgcxBlendFactor src_factor,
@@ -894,14 +942,22 @@ void vgcx_set_alpha_update(bool enable) {
 }
 
 void vgcx_set_dst_alpha(bool enable, uint8_t alpha) {
+    if (g_vgcx.dst_alpha_enable == enable && g_vgcx.dst_alpha_val == alpha) return;
     if (g_vgcx.dst_alpha_enable != enable) VGCX_MARK_SHADER_DIRTY();
     g_vgcx.dst_alpha_enable = enable;
     g_vgcx.dst_alpha_val    = alpha;
+    VGCX_MARK_FRAG_UDIRTY();
 }
 
 void vgcx_set_cull_mode(VgcxCullMode mode) { g_vgcx.cull_mode = mode; }
 
 void vgcx_set_fog(VgcxFogType type, float startz, float endz, float nearz, float farz, VgcxColor color) {
+    if (g_vgcx.fog_type == type && g_vgcx.fog_start == startz && g_vgcx.fog_end == endz &&
+        g_vgcx.fog_near == nearz && g_vgcx.fog_far == farz &&
+        g_vgcx.fog_color.r == color.r && g_vgcx.fog_color.g == color.g &&
+        g_vgcx.fog_color.b == color.b && g_vgcx.fog_color.a == color.a) {
+        return;
+    }
     if (g_vgcx.fog_type != type) VGCX_MARK_SHADER_DIRTY();
     g_vgcx.fog_type  = type;
     g_vgcx.fog_start = startz;
@@ -916,6 +972,7 @@ void vgcx_set_fog(VgcxFogType type, float startz, float endz, float nearz, float
     g_vgcx.fog_color_f[2] = (float)color.b * (1.0f / 255.0f);
     g_vgcx.fog_color_f[3] = (float)color.a * (1.0f / 255.0f);
     VGCX_MARK_UDIRTY(VGCX_UDIRTY_FOG);
+    VGCX_MARK_FRAG_UDIRTY();
 }
 
 void vgcx_set_line_width(uint8_t width, uint32_t tex_offsets) {

@@ -113,13 +113,22 @@ void vgcx_shadergen_capture_keys(VgcxVertKey *out_vkey, VgcxFragKey *out_fkey) {
 
         if (uses_ras) {
             if (ts->chan == VGCX_COLOR1A1 || ts->chan == VGCX_COLOR1 || ts->chan == VGCX_ALPHA1) {
-                fk.stage[s].ras_chan = 1u;
-                used_ch_mask |= 2u;
+                if (g_vgcx.num_chans >= 2u) {
+                    fk.stage[s].ras_chan = 1u;
+                    used_ch_mask |= 2u;
+                } else {
+                    /* GC/Wii XF hardware outputs black (0,0,0,0) for channels >= num_chans */
+                    fk.stage[s].ras_chan = 2u;
+                }
             } else if (ts->chan == VGCX_COLOR_ZERO || ts->chan == VGCX_COLOR_NULL) {
                 fk.stage[s].ras_chan = 2u;
             } else {
-                fk.stage[s].ras_chan = 0u;
-                used_ch_mask |= 1u;
+                if (g_vgcx.num_chans >= 1u) {
+                    fk.stage[s].ras_chan = 0u;
+                    used_ch_mask |= 1u;
+                } else {
+                    fk.stage[s].ras_chan = 2u;
+                }
             }
         } else {
             fk.stage[s].ras_chan = 2u;
@@ -161,7 +170,8 @@ void vgcx_shadergen_capture_keys(VgcxVertKey *out_vkey, VgcxFragKey *out_fkey) {
         fk.alpha_op      = (uint8_t)g_vgcx.alpha_op;
     }
 
-    fk.fog_enable       = (g_vgcx.fog_type != VGCX_FOG_NONE) ? 1u : 0u;
+    vk.fog_mode = canonical_fog_mode(g_vgcx.fog_type, &vk.fog_ortho);
+    fk.fog_enable = (vk.fog_mode != 0u) ? 1u : 0u;
     /* On GC/Wii hardware, GXSetDstAlpha replaces only the alpha written to the EFB *after* blending;
      * it never replaces the source alpha fed into SRCALPHA / INVSRCALPHA blend factors. */
     bool blend_uses_src_alpha =
@@ -218,8 +228,6 @@ void vgcx_shadergen_capture_keys(VgcxVertKey *out_vkey, VgcxFragKey *out_fkey) {
             vk.chan[c].alpha_light_mask = (uint8_t)(ac->light_mask & 0xFFu);
         }
     }
-
-    vk.fog_mode = canonical_fog_mode(g_vgcx.fog_type, &vk.fog_ortho);
 
     if (out_vkey) *out_vkey = vk;
     if (out_fkey) *out_fkey = fk;
@@ -774,10 +782,11 @@ size_t vgcx_shadergen_emit_frag_cg(const VgcxFragKey *k, char *out_buf, size_t b
     cg_addf(&sb, "half4 main(\n");
     bool first_p = true;
 #define EMIT_SEP() do { cg_addf(&sb, "%s", first_p ? "    " : ",\n    "); first_p = false; } while (0)
+    bool has_uv01_vec4 = need_uv1 || need_uv23;
     if (need_col0) {
         EMIT_SEP(); cg_addf(&sb, "half4 v_col0 : TEXCOORD0");
     }
-    if (need_uv1) {
+    if (has_uv01_vec4) {
         EMIT_SEP(); cg_addf(&sb, "float4 v_uv01 : TEXCOORD1");
     } else if (need_uv0) {
         EMIT_SEP(); cg_addf(&sb, "float2 v_uv0 : TEXCOORD1");
@@ -826,14 +835,14 @@ size_t vgcx_shadergen_emit_frag_cg(const VgcxFragKey *k, char *out_buf, size_t b
     /* Hoist deduplicated tex2D fetches shared across multiple TEV stages */
     for (uint32_t f = 0; f < tex_fetch_count; ++f) {
         if (tex_fetches[f].count >= 2u) {
-            const char *uv_e = frag_uv_expr(tex_fetches[f].uv, need_uv1);
+            const char *uv_e = frag_uv_expr(tex_fetches[f].uv, has_uv01_vec4);
             cg_addf(&sb, "    half4 tex_f%u = (half4)tex2D(u_tex%d, %s);\n",
                     (unsigned)f, (int)tex_fetches[f].unit, uv_e);
         }
     }
 
     for (uint8_t s = 0; s < k->num_stages; ++s) {
-        const char *uv_expr = frag_uv_expr(k->stage[s].uv_idx, need_uv1);
+        const char *uv_expr = frag_uv_expr(k->stage[s].uv_idx, has_uv01_vec4);
 
         char tsw[6], rsw[6];
         emit_swizzle_suffix(k->stage[s].tex_swap, tsw);

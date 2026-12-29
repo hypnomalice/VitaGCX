@@ -275,9 +275,11 @@ void vgcx_compute_viewport_and_scissor(float *out_vx, float *out_vy,
 }
 
 void vgcx_invalidate_hw_state_cache(void) {
-    g_vgcx.last_bound_pipe = NULL;
-    g_vgcx.hw_state_valid  = false;
-    g_vgcx.last_bound_vbo  = NULL;
+    g_vgcx.last_bound_pipe  = NULL;
+    g_vgcx.hw_state_valid   = false;
+    g_vgcx.last_bound_vbo   = NULL;
+    g_vgcx.last_frag_u_pipe = NULL;
+    g_vgcx.frag_u_dirty     = true;
     memset(g_vgcx.last_bound_tex, 0, sizeof(g_vgcx.last_bound_tex));
 }
 
@@ -325,10 +327,7 @@ VgcxResult vgcx_begin_frame(bool manage_pass, const VgcxColor *clear_color, floa
     }
 
     g_vgcx.in_frame = true;
-    g_vgcx.last_bound_pipe = NULL;
-    g_vgcx.hw_state_valid  = false;
-    g_vgcx.last_bound_vbo  = NULL;
-    memset(g_vgcx.last_bound_tex, 0, sizeof(g_vgcx.last_bound_tex));
+    vgcx_invalidate_hw_state_cache();
     vgcx_apply_viewport_and_scissor();
     return VGCX_OK;
 }
@@ -363,10 +362,7 @@ void vgcx_clear_efb(bool clear_color, bool clear_depth) {
     clr.clear_depth = clear_depth;
     clr.depth       = (float)g_vgcx.clear_z / 16777215.0f;
     vgxm_clear(&clr);
-    g_vgcx.last_bound_pipe = NULL;
-    g_vgcx.hw_state_valid  = false;
-    g_vgcx.last_bound_vbo  = NULL;
-    memset(g_vgcx.last_bound_tex, 0, sizeof(g_vgcx.last_bound_tex));
+    vgcx_invalidate_hw_state_cache();
 }
 
 uint32_t vgcx_register_external_texture(const VgxmTexture *tex) {
@@ -461,10 +457,7 @@ VgcxResult vgcx_begin_subtarget(void *dest_key, uint16_t width, uint16_t height,
     g_vgcx.subtarget_paused_main_pass = paused_main;
     g_vgcx.active_subtarget = slot;
     g_vgcx.in_frame         = true;
-    g_vgcx.last_bound_pipe  = NULL;
-    g_vgcx.hw_state_valid   = false;
-    g_vgcx.last_bound_vbo   = NULL;
-    memset(g_vgcx.last_bound_tex, 0, sizeof(g_vgcx.last_bound_tex));
+    vgcx_invalidate_hw_state_cache();
     vgcx_apply_viewport_and_scissor();
     return VGCX_OK;
 }
@@ -475,10 +468,7 @@ VgcxResult vgcx_end_subtarget(void) {
     bool resume_main = g_vgcx.subtarget_paused_main_pass;
     g_vgcx.subtarget_paused_main_pass = false;
     g_vgcx.active_subtarget = -1;
-    g_vgcx.last_bound_pipe  = NULL;
-    g_vgcx.hw_state_valid   = false;
-    g_vgcx.last_bound_vbo   = NULL;
-    memset(g_vgcx.last_bound_tex, 0, sizeof(g_vgcx.last_bound_tex));
+    vgcx_invalidate_hw_state_cache();
     g_vgcx.stats.efb_copies++;
     if (resume_main) {
         VgxmResult rr = vgxm_begin_pass(NULL, NULL);

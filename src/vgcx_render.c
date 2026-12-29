@@ -920,7 +920,8 @@ static inline void write_u_f32(void *buf, VgxmUniform u, const float *vals, uint
     }
 }
 
-static void upload_uniforms(VgxmDeferredCtx *dctx, const VgcxShaderProgram *prog, uint8_t tier_idx,
+static void upload_uniforms(VgxmDeferredCtx *dctx, VgxmPipeline *pipe,
+                            const VgcxShaderProgram *prog, uint8_t tier_idx,
                             bool cpu_transformed, uint8_t active_mtx) {
     bool is_spec = (tier_idx == 4u);
     uint8_t cap_tier = is_spec ? 2u : tier_idx;
@@ -943,29 +944,34 @@ static void upload_uniforms(VgxmDeferredCtx *dctx, const VgcxShaderProgram *prog
             if (cpu_transformed) {
                 write_u_f32(vbuf, prog->u_mvp, &g_vgcx.proj_gxm[0][0], 16u);
             } else {
-                float mvp[16];
-                const float (*P)[4] = g_vgcx.proj_gxm;
-                const float (*M)[4] = g_vgcx.pos_mtx[ms];
+                if (g_vgcx.mvp_proj_gen[ms] != g_vgcx.proj_gen ||
+                    g_vgcx.mvp_pos_gen[ms]  != g_vgcx.pos_mtx_gen[ms]) {
+                    float *mvp = g_vgcx.cached_mvp[ms];
+                    const float (*P)[4] = g_vgcx.proj_gxm;
+                    const float (*M)[4] = g_vgcx.pos_mtx[ms];
 #if defined(__ARM_NEON)
-                float32x4_t m0 = vld1q_f32(M[0]);
-                float32x4_t m1 = vld1q_f32(M[1]);
-                float32x4_t m2 = vld1q_f32(M[2]);
-                for (int r = 0; r < 4; ++r) {
-                    float32x4_t acc = vmulq_n_f32(m0, P[r][0]);
-                    acc = vmlaq_n_f32(acc, m1, P[r][1]);
-                    acc = vmlaq_n_f32(acc, m2, P[r][2]);
-                    vst1q_f32(&mvp[r * 4], acc);
-                    mvp[r * 4 + 3] += P[r][3];
-                }
+                    float32x4_t m0 = vld1q_f32(M[0]);
+                    float32x4_t m1 = vld1q_f32(M[1]);
+                    float32x4_t m2 = vld1q_f32(M[2]);
+                    for (int r = 0; r < 4; ++r) {
+                        float32x4_t acc = vmulq_n_f32(m0, P[r][0]);
+                        acc = vmlaq_n_f32(acc, m1, P[r][1]);
+                        acc = vmlaq_n_f32(acc, m2, P[r][2]);
+                        vst1q_f32(&mvp[r * 4], acc);
+                        mvp[r * 4 + 3] += P[r][3];
+                    }
 #else
-                for (int r = 0; r < 4; ++r) {
-                    mvp[r * 4 + 0] = P[r][0] * M[0][0] + P[r][1] * M[1][0] + P[r][2] * M[2][0];
-                    mvp[r * 4 + 1] = P[r][0] * M[0][1] + P[r][1] * M[1][1] + P[r][2] * M[2][1];
-                    mvp[r * 4 + 2] = P[r][0] * M[0][2] + P[r][1] * M[1][2] + P[r][2] * M[2][2];
-                    mvp[r * 4 + 3] = P[r][0] * M[0][3] + P[r][1] * M[1][3] + P[r][2] * M[2][3] + P[r][3];
-                }
+                    for (int r = 0; r < 4; ++r) {
+                        mvp[r * 4 + 0] = P[r][0] * M[0][0] + P[r][1] * M[1][0] + P[r][2] * M[2][0];
+                        mvp[r * 4 + 1] = P[r][0] * M[0][1] + P[r][1] * M[1][1] + P[r][2] * M[2][1];
+                        mvp[r * 4 + 2] = P[r][0] * M[0][2] + P[r][1] * M[1][2] + P[r][2] * M[2][2];
+                        mvp[r * 4 + 3] = P[r][0] * M[0][3] + P[r][1] * M[1][3] + P[r][2] * M[2][3] + P[r][3];
+                    }
 #endif
-                write_u_f32(vbuf, prog->u_mvp, mvp, 16u);
+                    g_vgcx.mvp_proj_gen[ms] = g_vgcx.proj_gen;
+                    g_vgcx.mvp_pos_gen[ms]  = g_vgcx.pos_mtx_gen[ms];
+                }
+                write_u_f32(vbuf, prog->u_mvp, g_vgcx.cached_mvp[ms], 16u);
             }
         }
         if (prog->u_proj.param) {
@@ -1177,9 +1183,16 @@ static void upload_uniforms(VgxmDeferredCtx *dctx, const VgcxShaderProgram *prog
 
     /* ---- Fragment Uniforms ---- */
     if (!prog->has_frag_uniforms) return;
+    if (!dctx && g_vgcx.last_frag_u_pipe == pipe && !g_vgcx.frag_u_dirty) {
+        return;
+    }
 
     void *fbuf = dctx ? vgxm_dctx_reserve_fragment_uniforms(dctx) : vgxm_reserve_fragment_uniforms();
     if (fbuf) {
+        if (!dctx) {
+            g_vgcx.last_frag_u_pipe = pipe;
+            g_vgcx.frag_u_dirty     = false;
+        }
         if (tier_idx == 3u) {
             /* Z-Texture fragment shader */
             if (prog->u_ztex_cfg.param) {
@@ -1716,7 +1729,7 @@ static bool issue_gpu_draw_target(VgxmDeferredCtx *dctx, VgcxPrimitive prim,
             }
         }
 
-        upload_uniforms(dctx, active_prog, tier_idx, cpu_transformed, active_mtx);
+        upload_uniforms(dctx, pipe, active_prog, tier_idx, cpu_transformed, active_mtx);
         vgxm_dctx_bind_vertex_stream(dctx, 0u, gpu_vbo);
         if (!gpu_ibo) {
             vgxm_dctx_draw(dctx, gxm_prim, 0u, vert_count);
@@ -1729,7 +1742,12 @@ static bool issue_gpu_draw_target(VgxmDeferredCtx *dctx, VgcxPrimitive prim,
 
     if (pipe != g_vgcx.last_bound_pipe) {
         vgxm_bind_pipeline(pipe);
-        g_vgcx.last_bound_pipe = pipe;
+        g_vgcx.last_bound_pipe  = pipe;
+        /* vgxm_bind_pipeline() syncs pipe->cull/depth/line_width defaults onto SceGxmContext
+         * (and may reset frag_tex if precomp_fs was active), so invalidate VGCX's HW shadow. */
+        g_vgcx.hw_state_valid   = false;
+        g_vgcx.last_frag_u_pipe = NULL;
+        g_vgcx.frag_u_dirty     = true;
     }
     if (!g_vgcx.hw_state_valid || g_vgcx.last_cull != g_vgcx.cull_mode) {
         vgxm_set_cull(to_vgxm_cull(g_vgcx.cull_mode));
@@ -1777,7 +1795,7 @@ static bool issue_gpu_draw_target(VgxmDeferredCtx *dctx, VgcxPrimitive prim,
         }
     }
 
-    upload_uniforms(NULL, active_prog, tier_idx, cpu_transformed, active_mtx);
+    upload_uniforms(NULL, pipe, active_prog, tier_idx, cpu_transformed, active_mtx);
     if (!g_vgcx.hw_state_valid || g_vgcx.last_bound_vbo != gpu_vbo) {
         vgxm_bind_vertex_stream(0u, gpu_vbo);
         g_vgcx.last_bound_vbo = gpu_vbo;

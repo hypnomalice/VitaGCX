@@ -377,6 +377,15 @@ typedef struct {
     uint32_t            last_line_width;
     const VgxmTexture  *last_bound_tex[VGCX_MAX_TEX_MAPS];
     const void         *last_bound_vbo;
+    /* Fragment uniform redundancy cache (skips sceGxmReserveFragmentDefaultUniformBuffer when unchanged) */
+    VgxmPipeline       *last_frag_u_pipe;
+    bool                frag_u_dirty;
+    /* Generation-cached MVP = P * M matrices (avoids redundant NEON mat4 mul per draw) */
+    uint32_t            proj_gen;
+    uint32_t            pos_mtx_gen[VGCX_MAX_POS_MTX];
+    uint32_t            mvp_proj_gen[VGCX_MAX_POS_MTX];
+    uint32_t            mvp_pos_gen[VGCX_MAX_POS_MTX];
+    float               cached_mvp[VGCX_MAX_POS_MTX][16];
     /* Dirty-cached pre-packed uniform arrays for specialized shaders */
     uint32_t            u_dirty;
     uint32_t            u_light_cnt;
