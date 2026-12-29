@@ -107,7 +107,7 @@ void vgcx_shadergen_capture_keys(VgcxVertKey *out_vkey, VgcxFragKey *out_fkey) {
         bool uses_tex = stage_uses_tex(ts) && (ts->map < VGCX_MAX_TEX_MAPS) && (ts->coord < VGCX_MAX_TEX_COORDS);
         bool uses_ras = stage_uses_ras(ts);
 
-        fk.stage[s].tex_unit = uses_tex ? (int8_t)(ts->map & 3u) : -1;
+        fk.stage[s].tex_unit = uses_tex ? (int8_t)(ts->map & 7u) : -1;
         fk.stage[s].uv_idx   = uses_tex ? (uint8_t)(ts->coord < 4u ? ts->coord : 0u) : 0u;
         if (uses_tex) used_uv_mask |= (uint8_t)(1u << fk.stage[s].uv_idx);
 
@@ -172,12 +172,19 @@ void vgcx_shadergen_capture_keys(VgcxVertKey *out_vkey, VgcxFragKey *out_fkey) {
         const VgcxChanCtrl *ac = &g_vgcx.alpha_ctrl[c];
         vk.chan[c].color_enable     = cc->enable ? 1u : 0u;
         vk.chan[c].color_mat_src    = (cc->mat_src == VGCX_SRC_VTX) ? 1u : 0u;
+        vk.chan[c].alpha_enable     = ac->enable ? 1u : 0u;
         vk.chan[c].alpha_mat_src    = (ac->mat_src == VGCX_SRC_VTX) ? 1u : 0u;
         if (cc->enable) {
             vk.chan[c].color_amb_src    = (cc->amb_src == VGCX_SRC_VTX) ? 1u : 0u;
             vk.chan[c].color_diff_fn    = (uint8_t)cc->diff_fn;
             vk.chan[c].color_attn_fn    = (uint8_t)cc->attn_fn;
             vk.chan[c].color_light_mask = (uint8_t)(cc->light_mask & 0xFFu);
+        }
+        if (ac->enable) {
+            vk.chan[c].alpha_amb_src    = (ac->amb_src == VGCX_SRC_VTX) ? 1u : 0u;
+            vk.chan[c].alpha_diff_fn    = (uint8_t)ac->diff_fn;
+            vk.chan[c].alpha_attn_fn    = (uint8_t)ac->attn_fn;
+            vk.chan[c].alpha_light_mask = (uint8_t)(ac->light_mask & 0xFFu);
         }
     }
 
@@ -192,14 +199,18 @@ void vgcx_shadergen_capture_keys(VgcxVertKey *out_vkey, VgcxFragKey *out_fkey) {
         const VgcxTexGenState *tg = &g_vgcx.texgen[t];
         vk.texgen[t].active = 1u;
         vk.texgen[t].is_3x4 = (tg->func == VGCX_TG_MTX3x4) ? 1u : 0u;
-        if (tg->src == VGCX_TG_POS)      vk.texgen[t].src_kind = 4u;
-        else if (tg->src == VGCX_TG_NRM) vk.texgen[t].src_kind = 5u;
+        if (tg->src == VGCX_TG_POS)         vk.texgen[t].src_kind = 4u;
+        else if (tg->src == VGCX_TG_NRM)    vk.texgen[t].src_kind = 5u;
+        else if (tg->src == VGCX_TG_COLOR0) vk.texgen[t].src_kind = 6u;
+        else if (tg->src == VGCX_TG_COLOR1) vk.texgen[t].src_kind = 7u;
         else if (tg->src >= VGCX_TG_TEX0 && tg->src <= VGCX_TG_TEX3)
             vk.texgen[t].src_kind = (uint8_t)(tg->src - VGCX_TG_TEX0);
         else
             vk.texgen[t].src_kind = 0u;
         vk.texgen[t].identity_mtx = (tg->mtx == VGCX_IDENTITY) ? 1u : 0u;
         vk.texgen[t].manual_scale = tg->manual_scale ? 1u : 0u;
+        vk.texgen[t].dual_post    = (tg->postmtx >= VGCX_PTTEXMTX0 && tg->postmtx < VGCX_PTIDENTITY) ? 1u : 0u;
+        vk.texgen[t].dual_norm    = (vk.texgen[t].dual_post && tg->normalize) ? 1u : 0u;
     }
 
     vk.fog_mode = canonical_fog_mode(g_vgcx.fog_type, &vk.fog_ortho);
@@ -217,20 +228,49 @@ size_t vgcx_shadergen_emit_vert_cg(const VgcxVertKey *k, char *out_buf, size_t b
     CgBuf sb = { out_buf, buf_cap, 0u, false };
 
     bool need_nrm = false;
+    bool need_vnrm = false;
     bool need_col0 = false;
     bool need_col1 = false;
     bool need_uv01 = false;
     bool need_uv23 = false;
+    bool need_mat_u = false;
+    bool need_amb_u = false;
+    bool need_tg_cfg = false;
+    bool need_tg_mtx = false;
+    bool need_post_mtx = false;
+    bool need_attn = false;
     uint8_t all_lights = 0u;
 
     for (uint8_t c = 0; c < k->num_chans && c < VGCX_SPEC_MAX_CHANS; ++c) {
         if (k->chan[c].color_enable) {
             all_lights |= k->chan[c].color_light_mask;
-            if (k->chan[c].color_light_mask && k->chan[c].color_diff_fn != VGCX_DF_NONE) need_nrm = true;
+            if (k->chan[c].color_light_mask) {
+                if (k->chan[c].color_diff_fn != VGCX_DF_NONE || k->chan[c].color_attn_fn == VGCX_AF_SPEC) {
+                    need_nrm = true;
+                    need_vnrm = true;
+                }
+                if (k->chan[c].color_attn_fn != VGCX_AF_NONE) need_attn = true;
+            }
             if (k->chan[c].color_amb_src) { if (c == 0) need_col0 = true; else need_col1 = true; }
+            else need_amb_u = true;
+        }
+        if (k->chan[c].alpha_enable) {
+            all_lights |= k->chan[c].alpha_light_mask;
+            if (k->chan[c].alpha_light_mask) {
+                if (k->chan[c].alpha_diff_fn != VGCX_DF_NONE || k->chan[c].alpha_attn_fn == VGCX_AF_SPEC) {
+                    need_nrm = true;
+                    need_vnrm = true;
+                }
+                if (k->chan[c].alpha_attn_fn != VGCX_AF_NONE) need_attn = true;
+            }
+            if (k->chan[c].alpha_amb_src) { if (c == 0) need_col0 = true; else need_col1 = true; }
+            else need_amb_u = true;
         }
         if (k->chan[c].color_mat_src || k->chan[c].alpha_mat_src) {
             if (c == 0) need_col0 = true; else need_col1 = true;
+        }
+        if (!k->chan[c].color_mat_src || !k->chan[c].alpha_mat_src) {
+            need_mat_u = true;
         }
     }
     for (uint8_t t = 0; t < k->num_tex_gens && t < VGCX_SPEC_MAX_TEXGENS; ++t) {
@@ -238,6 +278,9 @@ size_t vgcx_shadergen_emit_vert_cg(const VgcxVertKey *k, char *out_buf, size_t b
         if (k->texgen[t].src_kind == 5u) need_nrm = true;
         if (k->texgen[t].src_kind <= 1u) need_uv01 = true;
         if (k->texgen[t].src_kind == 2u || k->texgen[t].src_kind == 3u) need_uv23 = true;
+        if (k->texgen[t].manual_scale) need_tg_cfg = true;
+        if (!k->texgen[t].identity_mtx || k->texgen[t].is_3x4) need_tg_mtx = true;
+        if (k->texgen[t].dual_post) need_post_mtx = true;
     }
 
     uint32_t max_light_idx = 0u;
@@ -260,18 +303,26 @@ size_t vgcx_shadergen_emit_vert_cg(const VgcxVertKey *k, char *out_buf, size_t b
 
     cg_addf(&sb, "    uniform float4 u_proj[4],\n");
     cg_addf(&sb, "    uniform float4 u_mv[3],\n");
-    if (need_nrm) cg_addf(&sb, "    uniform float4 u_nrm_mtx[3],\n");
-    cg_addf(&sb, "    uniform float4 u_chan_mat[%u],\n", (unsigned)(k->num_chans ? k->num_chans : 1u));
-    cg_addf(&sb, "    uniform float4 u_chan_amb[%u],\n", (unsigned)(k->num_chans ? k->num_chans : 1u));
+    if (need_vnrm) cg_addf(&sb, "    uniform float4 u_nrm_mtx[3],\n");
+    if (need_mat_u) cg_addf(&sb, "    uniform float4 u_chan_mat[%u],\n", (unsigned)(k->num_chans ? k->num_chans : 1u));
+    if (need_amb_u) cg_addf(&sb, "    uniform float4 u_chan_amb[%u],\n", (unsigned)(k->num_chans ? k->num_chans : 1u));
     if (max_light_idx > 0u) {
         cg_addf(&sb, "    uniform float4 u_light_pos[%u],\n", (unsigned)max_light_idx);
-        cg_addf(&sb, "    uniform float4 u_light_dir[%u],\n", (unsigned)max_light_idx);
+        if (need_attn) cg_addf(&sb, "    uniform float4 u_light_dir[%u],\n", (unsigned)max_light_idx);
         cg_addf(&sb, "    uniform float4 u_light_col[%u],\n", (unsigned)max_light_idx);
-        cg_addf(&sb, "    uniform float4 u_light_attn[%u],\n", (unsigned)max_light_idx);
+        if (need_attn) {
+            cg_addf(&sb, "    uniform float4 u_light_attn[%u],\n", (unsigned)max_light_idx);
+            cg_addf(&sb, "    uniform float4 u_light_attn2[%u],\n", (unsigned)max_light_idx);
+        }
     }
-    if (active_tgens > 0u) {
+    if (need_tg_cfg && active_tgens > 0u) {
         cg_addf(&sb, "    uniform float4 u_texgen_cfg[%u],\n", (unsigned)active_tgens);
+    }
+    if (need_tg_mtx && active_tgens > 0u) {
         cg_addf(&sb, "    uniform float4 u_texmtx[%u],\n", (unsigned)(active_tgens * 3u));
+    }
+    if (need_post_mtx && active_tgens > 0u) {
+        cg_addf(&sb, "    uniform float4 u_postmtx[%u],\n", (unsigned)(active_tgens * 3u));
     }
     if (k->fog_mode > 0u) {
         cg_addf(&sb, "    uniform float4 u_fog_params,\n");
@@ -290,56 +341,151 @@ size_t vgcx_shadergen_emit_vert_cg(const VgcxVertKey *k, char *out_buf, size_t b
     cg_addf(&sb, "    float4 p4 = float4(a_pos, 1.0f);\n");
     cg_addf(&sb, "    float4 vpos = float4(dot(u_mv[0], p4), dot(u_mv[1], p4), dot(u_mv[2], p4), 1.0f);\n");
     cg_addf(&sb, "    o_pos = float4(dot(u_proj[0], vpos), dot(u_proj[1], vpos), dot(u_proj[2], vpos), dot(u_proj[3], vpos));\n");
+    cg_addf(&sb, "    {\n");
+    cg_addf(&sb, "        float z_sl = max(abs(o_pos.w), 1.0f) * 1e-4f;\n");
+    cg_addf(&sb, "        float z_fx = o_pos.z;\n");
+    cg_addf(&sb, "        z_fx = (o_pos.w > 0.0f && z_fx < 0.0f && z_fx >= -z_sl) ? 0.0f : z_fx;\n");
+    cg_addf(&sb, "        z_fx = (o_pos.w > 0.0f && z_fx > o_pos.w && z_fx <= o_pos.w + z_sl) ? o_pos.w : z_fx;\n");
+    cg_addf(&sb, "        o_pos = float4(o_pos.x, o_pos.y, z_fx, o_pos.w);\n");
+    cg_addf(&sb, "    }\n");
 
-    if (need_nrm) {
+    if (need_vnrm) {
         cg_addf(&sb, "    float3 vnrm = float3(dot(u_nrm_mtx[0].xyz, a_nrm), dot(u_nrm_mtx[1].xyz, a_nrm), dot(u_nrm_mtx[2].xyz, a_nrm));\n");
-        cg_addf(&sb, "    float nlen = length(vnrm); if (nlen > 1e-6f) vnrm /= nlen;\n");
+        cg_addf(&sb, "    float nlen = length(vnrm);\n");
+        cg_addf(&sb, "    vnrm = vnrm * ((nlen > 1e-6f) ? (1.0f / nlen) : 0.0f);\n");
     }
 
-    /* Color channels (fully unrolled, zero branches on inactive lights) */
+    /* Color & Alpha channels (branchless FP32 GX math, overflow-safe directional lights) */
     for (uint8_t c = 0; c < k->num_chans && c < VGCX_SPEC_MAX_CHANS; ++c) {
         const char *ocol = (c == 0u) ? "o_col0" : "o_col1";
         const char *acol = (c == 0u) ? "a_col0" : "a_col1";
         const char *mrgb = k->chan[c].color_mat_src ? acol : (c == 0u ? "u_chan_mat[0]" : "u_chan_mat[1]");
         const char *ma   = k->chan[c].alpha_mat_src ? acol : (c == 0u ? "u_chan_mat[0]" : "u_chan_mat[1]");
+        bool shared_ca = k->chan[c].color_enable && k->chan[c].alpha_enable &&
+                         k->chan[c].color_light_mask == k->chan[c].alpha_light_mask &&
+                         k->chan[c].color_diff_fn == k->chan[c].alpha_diff_fn &&
+                         k->chan[c].color_attn_fn == k->chan[c].alpha_attn_fn;
 
+        /* RGB channel (and Alpha too when both use identical light settings) */
         if (!k->chan[c].color_enable) {
-            cg_addf(&sb, "    %s = float4(%s.rgb, %s.a);\n", ocol, mrgb, ma);
+            cg_addf(&sb, "    float3 ch%u_rgb = %s.rgb;\n", (unsigned)c, mrgb);
         } else {
             const char *argb = k->chan[c].color_amb_src ? acol : (c == 0u ? "u_chan_amb[0]" : "u_chan_amb[1]");
-            cg_addf(&sb, "    {\n        float3 acc = %s.rgb;\n", argb);
+            const char *aa_s = k->chan[c].alpha_amb_src ? acol : (c == 0u ? "u_chan_amb[0]" : "u_chan_amb[1]");
+            cg_addf(&sb, "    float3 ch%u_rgb;\n", (unsigned)c);
+            if (shared_ca) cg_addf(&sb, "    float ch%u_a;\n", (unsigned)c);
+            cg_addf(&sb, "    {\n        float4 acc = float4(%s.rgb, %s.a);\n", argb, shared_ca ? aa_s : argb);
             for (uint32_t i = 0; i < 8u; ++i) {
                 if (!(k->chan[c].color_light_mask & (1u << i))) continue;
-                cg_addf(&sb, "        {\n");
-                cg_addf(&sb, "            float3 lv = u_light_pos[%u].xyz - vpos.xyz;\n", (unsigned)i);
-                cg_addf(&sb, "            float d = length(lv);\n");
-                cg_addf(&sb, "            float3 ld = (d > 1e-5f) ? (lv / d) : float3(0.0f, 0.0f, 1.0f);\n");
-                if (k->chan[c].color_attn_fn == VGCX_AF_SPEC) {
-                    cg_addf(&sb, "            float ndh = max(dot(vnrm, u_light_dir[%u].xyz), 0.0f);\n", (unsigned)i);
-                    cg_addf(&sb, "            float sp = (dot(vnrm, u_light_pos[%u].xyz) >= 0.0f) ? max(u_light_attn[%u].x + u_light_attn[%u].y * ndh, 0.0f) * ndh : 0.0f;\n",
-                            (unsigned)i, (unsigned)i, (unsigned)i);
-                    cg_addf(&sb, "            acc += u_light_col[%u].rgb * sp;\n", (unsigned)i);
+                if (k->chan[c].color_attn_fn == VGCX_AF_NONE && k->chan[c].color_diff_fn == VGCX_DF_NONE) {
+                    cg_addf(&sb, "        acc += u_light_col[%u];\n", (unsigned)i);
                 } else {
+                    cg_addf(&sb, "        {\n");
+                    cg_addf(&sb, "            float3 lv = u_light_pos[%u].xyz - vpos.xyz;\n", (unsigned)i);
+                    cg_addf(&sb, "            float lm = max(max(abs(lv.x), abs(lv.y)), abs(lv.z));\n");
+                    cg_addf(&sb, "            float3 lvs = lv * (1.0f / max(lm, 1e-6f));\n");
+                    cg_addf(&sb, "            float ds = length(lvs);\n");
+                    cg_addf(&sb, "            float3 ld = lvs * (1.0f / max(ds, 1e-6f));\n");
                     if (k->chan[c].color_diff_fn == VGCX_DF_CLAMP)
-                        cg_addf(&sb, "            float df = max(dot(vnrm, ld), 0.0f);\n");
+                        cg_addf(&sb, "            float facing = dot(vnrm, ld); float df = max(facing, 0.0f);\n");
                     else if (k->chan[c].color_diff_fn == VGCX_DF_SIGN)
-                        cg_addf(&sb, "            float df = dot(vnrm, ld);\n");
+                        cg_addf(&sb, "            float facing = dot(vnrm, ld); float df = facing;\n");
+                    else if (k->chan[c].color_attn_fn == VGCX_AF_SPEC)
+                        cg_addf(&sb, "            float facing = dot(vnrm, ld); float df = 1.0f;\n");
                     else
                         cg_addf(&sb, "            float df = 1.0f;\n");
 
                     if (k->chan[c].color_attn_fn == VGCX_AF_SPOT) {
-                        cg_addf(&sb, "            float ca = max(dot(-ld, u_light_dir[%u].xyz), 0.0f);\n", (unsigned)i);
-                        cg_addf(&sb, "            float att = max(u_light_attn[%u].x + u_light_attn[%u].y * ca, 0.0f) / max(u_light_attn[%u].z + u_light_attn[%u].w * d, 1e-5f);\n",
-                                (unsigned)i, (unsigned)i, (unsigned)i, (unsigned)i);
-                        cg_addf(&sb, "            acc += u_light_col[%u].rgb * (df * att);\n", (unsigned)i);
+                        cg_addf(&sb, "            float d = min(ds * lm, 1e15f);\n");
+                        cg_addf(&sb, "            float ca = max(dot(ld, u_light_dir[%u].xyz), 0.0f);\n", (unsigned)i);
+                        cg_addf(&sb, "            float top = max(u_light_attn[%u].x + ca * (u_light_attn[%u].y + ca * u_light_attn2[%u].x), 0.0f);\n",
+                                (unsigned)i, (unsigned)i, (unsigned)i);
+                        cg_addf(&sb, "            float bot = u_light_attn[%u].z + d * (u_light_attn[%u].w + d * u_light_attn2[%u].y);\n",
+                                (unsigned)i, (unsigned)i, (unsigned)i);
+                        cg_addf(&sb, "            float att = clamp(top / (abs(bot) > 1e-20f ? bot : 1e-20f), -1000.0f, 1000.0f);\n");
+                        cg_addf(&sb, "            acc += u_light_col[%u] * (df * att);\n", (unsigned)i);
+                    } else if (k->chan[c].color_attn_fn == VGCX_AF_SPEC) {
+                        cg_addf(&sb, "            float sc = (facing > 0.0f) ? max(dot(vnrm, u_light_dir[%u].xyz), 0.0f) : 0.0f;\n", (unsigned)i);
+                        cg_addf(&sb, "            float top = max(u_light_attn[%u].x + sc * (u_light_attn[%u].y + sc * u_light_attn2[%u].x), 0.0f);\n",
+                                (unsigned)i, (unsigned)i, (unsigned)i);
+                        cg_addf(&sb, "            float3 kd = float3(u_light_attn[%u].z, u_light_attn[%u].w, u_light_attn2[%u].y);\n",
+                                (unsigned)i, (unsigned)i, (unsigned)i);
+                        if (k->chan[c].color_diff_fn != VGCX_DF_NONE) {
+                            cg_addf(&sb, "            kd = kd * (1.0f / max(length(kd), 1e-20f));\n");
+                        }
+                        cg_addf(&sb, "            float bot = kd.x + sc * (kd.y + sc * kd.z);\n");
+                        cg_addf(&sb, "            float att = clamp(top / (abs(bot) > 1e-20f ? bot : 1e-20f), -1000.0f, 1000.0f);\n");
+                        cg_addf(&sb, "            acc += u_light_col[%u] * (df * att);\n", (unsigned)i);
                     } else {
-                        cg_addf(&sb, "            acc += u_light_col[%u].rgb * df;\n", (unsigned)i);
+                        cg_addf(&sb, "            acc += u_light_col[%u] * df;\n", (unsigned)i);
+                    }
+                    cg_addf(&sb, "        }\n");
+                }
+            }
+            cg_addf(&sb, "        ch%u_rgb = saturate(acc.rgb) * %s.rgb;\n", (unsigned)c, mrgb);
+            if (shared_ca) cg_addf(&sb, "        ch%u_a = saturate(acc.a) * %s.a;\n", (unsigned)c, ma);
+            cg_addf(&sb, "    }\n");
+        }
+
+        /* Alpha channel (only if not already computed with RGB) */
+        if (!shared_ca) {
+            if (!k->chan[c].alpha_enable) {
+                cg_addf(&sb, "    float ch%u_a = %s.a;\n", (unsigned)c, ma);
+            } else {
+                const char *aa = k->chan[c].alpha_amb_src ? acol : (c == 0u ? "u_chan_amb[0]" : "u_chan_amb[1]");
+                cg_addf(&sb, "    float ch%u_a;\n    {\n        float acc_a = %s.a;\n", (unsigned)c, aa);
+                for (uint32_t i = 0; i < 8u; ++i) {
+                    if (!(k->chan[c].alpha_light_mask & (1u << i))) continue;
+                    if (k->chan[c].alpha_attn_fn == VGCX_AF_NONE && k->chan[c].alpha_diff_fn == VGCX_DF_NONE) {
+                        cg_addf(&sb, "        acc_a += u_light_col[%u].a;\n", (unsigned)i);
+                    } else {
+                        cg_addf(&sb, "        {\n");
+                        cg_addf(&sb, "            float3 lv = u_light_pos[%u].xyz - vpos.xyz;\n", (unsigned)i);
+                        cg_addf(&sb, "            float lm = max(max(abs(lv.x), abs(lv.y)), abs(lv.z));\n");
+                        cg_addf(&sb, "            float3 lvs = lv * (1.0f / max(lm, 1e-6f));\n");
+                        cg_addf(&sb, "            float ds = length(lvs);\n");
+                        cg_addf(&sb, "            float3 ld = lvs * (1.0f / max(ds, 1e-6f));\n");
+                        if (k->chan[c].alpha_diff_fn == VGCX_DF_CLAMP)
+                            cg_addf(&sb, "            float facing = dot(vnrm, ld); float df = max(facing, 0.0f);\n");
+                        else if (k->chan[c].alpha_diff_fn == VGCX_DF_SIGN)
+                            cg_addf(&sb, "            float facing = dot(vnrm, ld); float df = facing;\n");
+                        else if (k->chan[c].alpha_attn_fn == VGCX_AF_SPEC)
+                            cg_addf(&sb, "            float facing = dot(vnrm, ld); float df = 1.0f;\n");
+                        else
+                            cg_addf(&sb, "            float df = 1.0f;\n");
+
+                        if (k->chan[c].alpha_attn_fn == VGCX_AF_SPOT) {
+                            cg_addf(&sb, "            float d = min(ds * lm, 1e15f);\n");
+                            cg_addf(&sb, "            float ca = max(dot(ld, u_light_dir[%u].xyz), 0.0f);\n", (unsigned)i);
+                            cg_addf(&sb, "            float top = max(u_light_attn[%u].x + ca * (u_light_attn[%u].y + ca * u_light_attn2[%u].x), 0.0f);\n",
+                                    (unsigned)i, (unsigned)i, (unsigned)i);
+                            cg_addf(&sb, "            float bot = u_light_attn[%u].z + d * (u_light_attn[%u].w + d * u_light_attn2[%u].y);\n",
+                                    (unsigned)i, (unsigned)i, (unsigned)i);
+                            cg_addf(&sb, "            float att = clamp(top / (abs(bot) > 1e-20f ? bot : 1e-20f), -1000.0f, 1000.0f);\n");
+                            cg_addf(&sb, "            acc_a += u_light_col[%u].a * (df * att);\n", (unsigned)i);
+                        } else if (k->chan[c].alpha_attn_fn == VGCX_AF_SPEC) {
+                            cg_addf(&sb, "            float sc = (facing > 0.0f) ? max(dot(vnrm, u_light_dir[%u].xyz), 0.0f) : 0.0f;\n", (unsigned)i);
+                            cg_addf(&sb, "            float top = max(u_light_attn[%u].x + sc * (u_light_attn[%u].y + sc * u_light_attn2[%u].x), 0.0f);\n",
+                                    (unsigned)i, (unsigned)i, (unsigned)i);
+                            cg_addf(&sb, "            float3 kd = float3(u_light_attn[%u].z, u_light_attn[%u].w, u_light_attn2[%u].y);\n",
+                                    (unsigned)i, (unsigned)i, (unsigned)i);
+                            if (k->chan[c].alpha_diff_fn != VGCX_DF_NONE) {
+                                cg_addf(&sb, "            kd = kd * (1.0f / max(length(kd), 1e-20f));\n");
+                            }
+                            cg_addf(&sb, "            float bot = kd.x + sc * (kd.y + sc * kd.z);\n");
+                            cg_addf(&sb, "            float att = clamp(top / (abs(bot) > 1e-20f ? bot : 1e-20f), -1000.0f, 1000.0f);\n");
+                            cg_addf(&sb, "            acc_a += u_light_col[%u].a * (df * att);\n", (unsigned)i);
+                        } else {
+                            cg_addf(&sb, "            acc_a += u_light_col[%u].a * df;\n", (unsigned)i);
+                        }
+                        cg_addf(&sb, "        }\n");
                     }
                 }
-                cg_addf(&sb, "        }\n");
+                cg_addf(&sb, "        ch%u_a = saturate(acc_a) * %s.a;\n    }\n", (unsigned)c, ma);
             }
-            cg_addf(&sb, "        %s = float4(saturate(acc) * %s.rgb, %s.a);\n    }\n", ocol, mrgb, ma);
         }
+
+        cg_addf(&sb, "    %s = float4(ch%u_rgb, ch%u_a);\n", ocol, (unsigned)c, (unsigned)c);
     }
     if (k->num_chans <= 1u && active_tgens > 2u) {
         cg_addf(&sb, "    o_col1 = float4(1.0f, 1.0f, 1.0f, 1.0f);\n");
@@ -360,27 +506,50 @@ size_t vgcx_shadergen_emit_vert_cg(const VgcxVertKey *k, char *out_buf, size_t b
         case 2u: src_expr = "float4(a_uv23.xy, 1.0f, 1.0f)"; raw_uv2 = "a_uv23.xy"; break;
         case 3u: src_expr = "float4(a_uv23.zw, 1.0f, 1.0f)"; raw_uv2 = "a_uv23.zw"; break;
         case 4u: src_expr = "float4(a_pos, 1.0f)";           raw_uv2 = "a_pos.xy";  break;
-        case 5u: src_expr = "float4(vnrm, 1.0f)";            raw_uv2 = "vnrm.xy";   break;
+        case 5u: src_expr = "float4(a_nrm, 1.0f)";           raw_uv2 = "a_nrm.xy";  break;
+        case 6u: src_expr = "float4(o_col0.rg, 1.0f, 1.0f)"; raw_uv2 = "o_col0.rg"; break;
+        case 7u: src_expr = (k->num_chans > 1u) ? "float4(o_col1.rg, 1.0f, 1.0f)" : "float4(0.0f, 0.0f, 1.0f, 1.0f)";
+                 raw_uv2  = (k->num_chans > 1u) ? "o_col1.rg" : "float2(0.0f, 0.0f)"; break;
         default: break;
         }
-        if (k->texgen[t].identity_mtx && !k->texgen[t].is_3x4) {
+        if (k->texgen[t].identity_mtx && !k->texgen[t].is_3x4 && !k->texgen[t].dual_post) {
             if (k->texgen[t].manual_scale)
-                cg_addf(&sb, "    uv_out[%u] = %s * u_texgen_cfg[%u].w;\n", (unsigned)t, raw_uv2, (unsigned)t);
+                cg_addf(&sb, "    uv_out[%u] = %s * u_texgen_cfg[%u].zw;\n", (unsigned)t, raw_uv2, (unsigned)t);
             else
                 cg_addf(&sb, "    uv_out[%u] = %s;\n", (unsigned)t, raw_uv2);
         } else {
             uint32_t b = t * 3u;
             cg_addf(&sb, "    {\n        float4 ts = %s;\n", src_expr);
-            cg_addf(&sb, "        float s = dot(u_texmtx[%u], ts);\n", (unsigned)(b + 0u));
-            cg_addf(&sb, "        float r = dot(u_texmtx[%u], ts);\n", (unsigned)(b + 1u));
-            if (k->texgen[t].is_3x4) {
-                cg_addf(&sb, "        float q = dot(u_texmtx[%u], ts);\n", (unsigned)(b + 2u));
-                cg_addf(&sb, "        if (abs(q) > 1e-5f) { s /= q; r /= q; }\n");
+            if (k->texgen[t].identity_mtx && !k->texgen[t].is_3x4) {
+                cg_addf(&sb, "        float tc_x = ts.x;\n        float tc_y = ts.y;\n        float tc_z = 1.0f;\n");
+            } else if (k->texgen[t].is_3x4) {
+                cg_addf(&sb, "        float tc_x = dot(u_texmtx[%u], ts);\n", (unsigned)(b + 0u));
+                cg_addf(&sb, "        float tc_y = dot(u_texmtx[%u], ts);\n", (unsigned)(b + 1u));
+                cg_addf(&sb, "        float tc_z = dot(u_texmtx[%u], ts);\n", (unsigned)(b + 2u));
+            } else {
+                cg_addf(&sb, "        float tc_x = dot(u_texmtx[%u], ts);\n", (unsigned)(b + 0u));
+                cg_addf(&sb, "        float tc_y = dot(u_texmtx[%u], ts);\n", (unsigned)(b + 1u));
+                cg_addf(&sb, "        float tc_z = 1.0f;\n");
+            }
+            if (k->texgen[t].dual_post) {
+                cg_addf(&sb, "        float3 pt_in = float3(tc_x, tc_y, tc_z);\n");
+                if (k->texgen[t].dual_norm) {
+                    cg_addf(&sb, "        float tcl = length(pt_in);\n");
+                    cg_addf(&sb, "        pt_in = pt_in * ((tcl > 1e-6f) ? (1.0f / tcl) : 1.0f);\n");
+                }
+                cg_addf(&sb, "        float4 tc4 = float4(pt_in, 1.0f);\n");
+                cg_addf(&sb, "        tc_x = dot(u_postmtx[%u], tc4);\n", (unsigned)(b + 0u));
+                cg_addf(&sb, "        tc_y = dot(u_postmtx[%u], tc4);\n", (unsigned)(b + 1u));
+                cg_addf(&sb, "        tc_z = dot(u_postmtx[%u], tc4);\n", (unsigned)(b + 2u));
+            }
+            if (k->texgen[t].is_3x4 || k->texgen[t].dual_post) {
+                cg_addf(&sb, "        float inv_q = (abs(tc_z) > 1e-5f) ? (1.0f / tc_z) : 1.0f;\n");
+                cg_addf(&sb, "        tc_x = tc_x * inv_q;\n        tc_y = tc_y * inv_q;\n");
             }
             if (k->texgen[t].manual_scale)
-                cg_addf(&sb, "        uv_out[%u] = float2(s, r) * u_texgen_cfg[%u].w;\n    }\n", (unsigned)t, (unsigned)t);
+                cg_addf(&sb, "        uv_out[%u] = float2(tc_x, tc_y) * u_texgen_cfg[%u].zw;\n    }\n", (unsigned)t, (unsigned)t);
             else
-                cg_addf(&sb, "        uv_out[%u] = float2(s, r);\n    }\n", (unsigned)t);
+                cg_addf(&sb, "        uv_out[%u] = float2(tc_x, tc_y);\n    }\n", (unsigned)t);
         }
     }
     cg_addf(&sb, "    o_uv01 = float4(uv_out[0], uv_out[1]);\n");
@@ -492,7 +661,7 @@ size_t vgcx_shadergen_emit_frag_cg(const VgcxFragKey *k, char *out_buf, size_t b
     uint8_t reg_read_mask = 0u;
 
     for (uint8_t s = 0; s < k->num_stages; ++s) {
-        if (k->stage[s].tex_unit >= 0 && k->stage[s].tex_unit < 4) {
+        if (k->stage[s].tex_unit >= 0 && k->stage[s].tex_unit < 8) {
             tex_mask |= (uint8_t)(1u << k->stage[s].tex_unit);
             if (k->stage[s].uv_idx >= 2u) need_uv23 = true;
         }
@@ -517,7 +686,7 @@ size_t vgcx_shadergen_emit_frag_cg(const VgcxFragKey *k, char *out_buf, size_t b
         cg_addf(&sb, ",\n    float4 v_col1 : TEXCOORD3,\n");
         cg_addf(&sb, "    float4 v_uv23 : TEXCOORD4");
     }
-    for (uint32_t u = 0; u < 4u; ++u) {
+    for (uint32_t u = 0; u < 8u; ++u) {
         if (tex_mask & (1u << u)) {
             cg_addf(&sb, ",\n    uniform sampler2D u_tex%u : TEXUNIT%u", (unsigned)u, (unsigned)u);
         }
@@ -592,13 +761,23 @@ size_t vgcx_shadergen_emit_frag_cg(const VgcxFragKey *k, char *out_buf, size_t b
             const char *sc   = (k->stage[s].c_scale == VGCX_CS_SCALE_2)  ? " * 2.0f" :
                                (k->stage[s].c_scale == VGCX_CS_SCALE_4)  ? " * 4.0f" :
                                (k->stage[s].c_scale == VGCX_CS_DIVIDE_2) ? " * 0.5f" : "";
-            /* Simplify ultra-common PASSCLR/REPLACE/MODULATE patterns for minimal SGX543 ALU ops */
+            /* Simplify ultra-common PASSCLR/REPLACE/MODULATE/ADD patterns for minimal SGX543 ALU ops */
             if (k->stage[s].c_in[0] == VGCX_CC_ZERO && k->stage[s].c_in[1] == VGCX_CC_ZERO &&
                 k->stage[s].c_in[2] == VGCX_CC_ZERO && k->stage[s].c_op == VGCX_TEV_ADD) {
                 cg_addf(&sb, "        float3 cr = (%s%s)%s;\n", cd, bias, sc);
             } else if (k->stage[s].c_in[0] == VGCX_CC_ZERO && k->stage[s].c_in[3] == VGCX_CC_ZERO &&
                        k->stage[s].c_op == VGCX_TEV_ADD) {
                 cg_addf(&sb, "        float3 cr = ((%s) * (%s)%s)%s;\n", cb, cc, bias, sc);
+            } else if (k->stage[s].c_in[2] == VGCX_CC_ZERO) {
+                if (k->stage[s].c_in[3] == VGCX_CC_ZERO && k->stage[s].c_op == VGCX_TEV_ADD)
+                    cg_addf(&sb, "        float3 cr = (%s%s)%s;\n", ca, bias, sc);
+                else
+                    cg_addf(&sb, "        float3 cr = (%s %s %s%s)%s;\n", cd, sign, ca, bias, sc);
+            } else if (k->stage[s].c_in[2] == VGCX_CC_ONE) {
+                if (k->stage[s].c_in[3] == VGCX_CC_ZERO && k->stage[s].c_op == VGCX_TEV_ADD)
+                    cg_addf(&sb, "        float3 cr = (%s%s)%s;\n", cb, bias, sc);
+                else
+                    cg_addf(&sb, "        float3 cr = (%s %s %s%s)%s;\n", cd, sign, cb, bias, sc);
             } else {
                 cg_addf(&sb, "        float3 cr = (%s %s lerp(%s, %s, %s)%s)%s;\n", cd, sign, ca, cb, cc, bias, sc);
             }
@@ -630,6 +809,11 @@ size_t vgcx_shadergen_emit_frag_cg(const VgcxFragKey *k, char *out_buf, size_t b
             } else if (k->stage[s].a_in[0] == VGCX_CA_ZERO && k->stage[s].a_in[3] == VGCX_CA_ZERO &&
                        k->stage[s].a_op == VGCX_TEV_ADD) {
                 cg_addf(&sb, "        float ar = ((%s) * (%s)%s)%s;\n", ab, ac, bias, sc);
+            } else if (k->stage[s].a_in[2] == VGCX_CA_ZERO) {
+                if (k->stage[s].a_in[3] == VGCX_CA_ZERO && k->stage[s].a_op == VGCX_TEV_ADD)
+                    cg_addf(&sb, "        float ar = (%s%s)%s;\n", aa, bias, sc);
+                else
+                    cg_addf(&sb, "        float ar = (%s %s %s%s)%s;\n", ad, sign, aa, bias, sc);
             } else {
                 cg_addf(&sb, "        float ar = (%s %s lerp(%s, %s, %s)%s)%s;\n", ad, sign, aa, ab, ac, bias, sc);
             }
@@ -639,7 +823,14 @@ size_t vgcx_shadergen_emit_frag_cg(const VgcxFragKey *k, char *out_buf, size_t b
         cg_addf(&sb, "    }\n");
     }
 
-    cg_addf(&sb, "    float4 out_col = saturate(r0);\n");
+    uint8_t last_c_reg = k->stage[k->num_stages - 1u].c_reg & 3u;
+    uint8_t last_a_reg = k->stage[k->num_stages - 1u].a_reg & 3u;
+    if (last_c_reg == last_a_reg) {
+        cg_addf(&sb, "    float4 out_col = saturate(r%u);\n", (unsigned)last_c_reg);
+    } else {
+        cg_addf(&sb, "    float4 out_col = saturate(float4(r%u.rgb, r%u.a));\n",
+                (unsigned)last_c_reg, (unsigned)last_a_reg);
+    }
 
     if (k->alpha_enabled) {
         emit_alpha_cmp(&sb, k->alpha_comp0, "u_alpha_cfg.y", "p0");

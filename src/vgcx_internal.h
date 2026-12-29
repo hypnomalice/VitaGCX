@@ -14,20 +14,10 @@ extern "C" {
 #define VGCX_MAX_SHADER_TEV_FAST 2u
 #define VGCX_MAX_SHADER_TEV_STD  4u
 #define VGCX_MAX_SHADER_TEV_FULL 8u
-#define VGCX_MAX_EXTERNAL_TEX    64u
+#define VGCX_MAX_EXTERNAL_TEX    1024u
 #define VGCX_MAX_SUBTARGETS      16u
-#define VGCX_SPEC_CACHE_CAP      128u
+#define VGCX_SPEC_CACHE_CAP      256u
 #define VGCX_SPEC_DUMP_SEEN_CAP  256u
-
-/* 64-byte SGX543 cache-line-aligned GPU vertex shared by all shader tiers */
-typedef struct {
-    float   pos[3];
-    float   nrm[3];
-    uint8_t col0[4];
-    uint8_t col1[4];
-    float   uv01[4]; /* xy = uv0, zw = uv1 */
-    float   uv23[4]; /* xy = uv2, zw = uv3 */
-} VgcxGpuVertex;
 
 typedef struct {
     bool         enable;
@@ -105,8 +95,10 @@ typedef struct {
     VgxmUniform  u_light_dir;
     VgxmUniform  u_light_col;
     VgxmUniform  u_light_attn;
+    VgxmUniform  u_light_attn2;
     VgxmUniform  u_texgen_cfg;
     VgxmUniform  u_texmtx;
+    VgxmUniform  u_postmtx;
     VgxmUniform  u_fog_params;
     /* Fragment uniforms */
     VgxmUniform  u_tev_meta;
@@ -121,6 +113,7 @@ typedef struct {
     VgxmUniform  u_alpha_cfg;
     VgxmUniform  u_fog_color;
     VgxmUniform  u_ztex_cfg;
+    bool         has_frag_uniforms;
 } VgcxShaderProgram;
 
 typedef struct {
@@ -131,7 +124,7 @@ typedef struct {
     uint8_t       logic_op;
     uint8_t       color_mask;
     uint8_t       prim_kind;     /* 0=tri/fill, 1=line, 2=point */
-    uint8_t       _pad;
+    uint8_t       idx_u32;       /* 0=16-bit indices, 1=32-bit indices */
     uint64_t      vhash;         /* Non-zero only when tier == 4 */
     uint64_t      fhash;         /* Non-zero only when tier == 4 */
 } VgcxPipelineKey;
@@ -140,6 +133,7 @@ typedef struct {
     uint64_t         hash;
     VgxmShader      *shader;
     VgcxShaderProgram uniforms;   /* Only relevant stage uniforms populated */
+    uint8_t          tex_mask;    /* Fragment only: bitmask of TEXUNIT0..3 actually sampled */
     bool             in_use;
     bool             miss_cached;/* True = tried bank/runtime and missed (avoid repeated lookups) */
 } VgcxSpecShaderEntry;
@@ -222,11 +216,16 @@ typedef struct {
     VgcxChanCtrl       alpha_ctrl[VGCX_MAX_CHANS];
     VgcxColor          chan_amb[VGCX_MAX_CHANS];
     VgcxColor          chan_mat[VGCX_MAX_CHANS];
+    float             chan_amb_f[VGCX_MAX_CHANS][4];
+    float             chan_mat_f[VGCX_MAX_CHANS][4];
     VgcxLightObj       lights[VGCX_MAX_LIGHTS];
+    float             light_col_f[VGCX_MAX_LIGHTS][4];
 
     /* TexCoord generation */
     uint8_t           num_tex_gens;
     VgcxTexGenState    texgen[VGCX_MAX_TEX_COORDS];
+    float             texgen_inv_s[VGCX_MAX_TEX_COORDS];
+    float             texgen_inv_t[VGCX_MAX_TEX_COORDS];
 
     /* TEV */
     uint8_t           num_tev_stages;
@@ -241,6 +240,7 @@ typedef struct {
     VgcxAlphaOp        alpha_op;
     VgcxCompare        alpha_comp1;
     uint8_t           alpha_ref1;
+    float             alpha_ref_f[2];
 
     bool              z_enable;
     VgcxCompare        z_func;
@@ -266,6 +266,8 @@ typedef struct {
     float             fog_near;
     float             fog_far;
     VgcxColor          fog_color;
+    float             fog_color_f[4];
+    float             fog_inv_range;
 
     uint8_t           line_width;
     uint8_t           point_size;
@@ -303,6 +305,10 @@ typedef struct {
 
     /* Specialized TEV shader bank, lookup caches, miss-dump & runtime Cg */
     VgxmBank          *spec_bank;
+    VgcxShaderLookupFn spec_lookup_cb;
+    void              *spec_lookup_user;
+    VgcxShaderMissFn   spec_miss_cb;
+    void              *spec_miss_user;
     VgcxSpecShaderEntry spec_vcache[VGCX_SPEC_CACHE_CAP];
     VgcxSpecShaderEntry spec_fcache[VGCX_SPEC_CACHE_CAP];
     uint32_t           spec_vcount;
@@ -315,6 +321,7 @@ typedef struct {
     VgcxPipelineEntry *pipe_cache;
     uint32_t          pipe_count;
     uint32_t          pipe_cap;
+    uint32_t          pipe_evict_cursor;
 
     VgcxTexCacheEntry *tex_cache;
     uint32_t          tex_cap;
@@ -325,6 +332,24 @@ typedef struct {
     const VgxmTexture *external_tex[VGCX_MAX_EXTERNAL_TEX];
     VgcxSubtargetEntry  subtargets[VGCX_MAX_SUBTARGETS];
     int32_t            active_subtarget; /* -1 = main pass */
+
+    /* Fast draw-time state caches (avoid redundant shadergen key capture, hashing, and pipe lookups) */
+    bool                shader_state_dirty;
+    bool                pipe_state_dirty;
+    uint8_t             cached_tier;
+    uint8_t             cached_spec_tex_mask;
+    uint8_t             cached_prim_kind;
+    uint8_t             cached_idx_u32;
+    uint64_t            cached_vhash;
+    uint64_t            cached_fhash;
+    VgcxShaderProgram   cached_spec_prog;
+    const VgcxShaderProgram *cached_active_prog;
+    VgxmPipeline       *cached_pipe;
+    VgxmPipeline       *last_bound_pipe;
+    /* O(1) open-addressing hash indices (-1 = empty) */
+    int16_t             spec_vhash_tab[512];
+    int16_t             spec_fhash_tab[512];
+    int16_t             pipe_hash_tab[1024];
 #endif
 } VgcxState;
 

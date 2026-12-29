@@ -23,15 +23,22 @@ typedef struct {
         uint8_t color_diff_fn;
         uint8_t color_attn_fn;
         uint8_t color_light_mask; /* Exact bitmask of active lights (0..7) */
+        uint8_t alpha_enable;
         uint8_t alpha_mat_src;
+        uint8_t alpha_amb_src;
+        uint8_t alpha_diff_fn;
+        uint8_t alpha_attn_fn;
+        uint8_t alpha_light_mask;
     } chan[VGCX_SPEC_MAX_CHANS];
     uint8_t num_tex_gens;
     struct {
         uint8_t active;
         uint8_t is_3x4;
-        uint8_t src_kind;         /* 0..3=TEX0..3, 4=POS, 5=NRM */
+        uint8_t src_kind;         /* 0..3=TEX0..3, 4=POS, 5=NRM, 6=COLOR0, 7=COLOR1 */
         uint8_t identity_mtx;     /* 1 = bypass 3x4 multiply */
         uint8_t manual_scale;
+        uint8_t dual_post;        /* 1 = apply post-transform matrix */
+        uint8_t dual_norm;        /* 1 = normalize before post-transform */
     } texgen[VGCX_SPEC_MAX_TEXGENS];
     uint8_t fog_mode;             /* 0=none, 1=lin, 2=exp, 3=exp2, 4=revexp, 5=revexp2 */
     uint8_t fog_ortho;
@@ -41,7 +48,7 @@ typedef struct {
 typedef struct {
     uint8_t num_stages;
     struct {
-        int8_t  tex_unit;         /* -1 if stage does not reference TEXC/TEXA, else 0..3 */
+        int8_t  tex_unit;         /* -1 if stage does not reference TEXC/TEXA, else 0..7 */
         uint8_t uv_idx;           /* 0..3 */
         uint8_t ras_chan;         /* 0=col0, 1=col1, 2=zero */
         uint8_t c_in[4];          /* VgcxTevColorArg 0..15 */
@@ -124,6 +131,27 @@ void vgcx_shadergen_enable_miss_dump(const char *dump_dir);
  * Compiled `.gxp` binaries are disk-cached inside `cache_dir`. Pass NULL to disable.
  */
 void vgcx_shadergen_enable_runtime_cg(const char *cache_dir);
+
+/**
+ * Optional callback invoked whenever a specialized shader misses all loaded banks and needs
+ * offline baking (e.g. forwarding into VitaLens `vlens_shader_miss_record()` for VitaBake).
+ * `salted_key_hash` is the canonical key hash XORed with stage salt (0x56455254 vert / 0x46524147 frag).
+ */
+typedef void (*VgcxShaderMissFn)(bool is_vert, uint64_t salted_key_hash, const char *stem,
+                                 const char *cg_source, size_t cg_len, void *user);
+void vgcx_shadergen_set_miss_callback(VgcxShaderMissFn fn, void *user);
+
+#ifndef VITAGCX_HOST_ONLY
+typedef struct VgxmShader VgxmShader;
+/**
+ * Optional external shader bank lookup callback (e.g. backed by VitaBakeRT `.vgxb`).
+ * Called first with `salted_key_hash` + `stem` (before emitting Cg), and if missed, called a
+ * second time with `cg_source_hash` (`stem == NULL`) so banks packed from cached runtime GXPs
+ * also resolve zero-plugin. Return a newly created `VgxmShader*` on hit, or NULL on miss.
+ */
+typedef VgxmShader *(*VgcxShaderLookupFn)(bool is_vert, uint64_t hash, const char *stem, void *user);
+void vgcx_shadergen_set_lookup_callback(VgcxShaderLookupFn fn, void *user);
+#endif
 
 #ifdef __cplusplus
 }

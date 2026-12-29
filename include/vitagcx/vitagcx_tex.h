@@ -54,6 +54,21 @@ VgcxResult vgcx_tex_cmpr_to_dxt1(const void *cmpr_src, uint32_t width, uint32_t 
                                uint8_t *out_dxt1);
 
 /**
+ * Untile GameCube C4 (8x8 4bpp tiles, high nibble = even x, low nibble = odd x) directly
+ * into SGX543/VitaGXM linear P4 indices (`((width+1)/2) * height` bytes, low nibble = even x,
+ * high nibble = odd x) for native `VGXM_TEX_P4_RGBA` hardware palette lookup (8x CDRAM savings).
+ */
+VgcxResult vgcx_tex_untile_c4_p4(const void *c4_src, uint32_t width, uint32_t height,
+                                 uint8_t *out_p4);
+
+/**
+ * Untile GameCube C8 (8x4 8bpp tiles) directly into linear 8-bit indices (`width * height` bytes)
+ * for native `VGXM_TEX_P8_RGBA` hardware palette lookup (4x CDRAM savings).
+ */
+VgcxResult vgcx_tex_untile_c8_p8(const void *c8_src, uint32_t width, uint32_t height,
+                                 uint8_t *out_p8);
+
+/**
  * Compute a fast 64-bit FNV-1a content hash over raw texture/TLUT bytes (used by cache keys).
  */
 uint64_t vgcx_tex_hash_bytes(const void *data, size_t bytes);

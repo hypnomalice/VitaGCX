@@ -7,6 +7,14 @@
 
 VgcxState g_vgcx;
 
+#ifndef VITAGCX_HOST_ONLY
+#define VGCX_MARK_SHADER_DIRTY() do { g_vgcx.shader_state_dirty = true; g_vgcx.pipe_state_dirty = true; } while (0)
+#define VGCX_MARK_PIPE_DIRTY()   do { g_vgcx.pipe_state_dirty = true; } while (0)
+#else
+#define VGCX_MARK_SHADER_DIRTY() ((void)0)
+#define VGCX_MARK_PIPE_DIRTY()   ((void)0)
+#endif
+
 static void mtx34_identity(VgxMtx34 m) {
     memset(m, 0, sizeof(VgxMtx34));
     m[0][0] = 1.0f;
@@ -111,8 +119,11 @@ void vgcx_state_reset_defaults(VgcxState *st) {
         st->alpha_ctrl[c] = (VgcxChanCtrl){ false, VGCX_SRC_REG, VGCX_SRC_VTX, 0u, VGCX_DF_NONE, VGCX_AF_NONE };
         st->chan_amb[c]   = (VgcxColor){ 0, 0, 0, 255 };
         st->chan_mat[c]   = (VgcxColor){ 255, 255, 255, 255 };
+        st->chan_amb_f[c][0] = 0.0f; st->chan_amb_f[c][1] = 0.0f; st->chan_amb_f[c][2] = 0.0f; st->chan_amb_f[c][3] = 1.0f;
+        st->chan_mat_f[c][0] = 1.0f; st->chan_mat_f[c][1] = 1.0f; st->chan_mat_f[c][2] = 1.0f; st->chan_mat_f[c][3] = 1.0f;
     }
     memset(st->lights, 0, sizeof(st->lights));
+    memset(st->light_col_f, 0, sizeof(st->light_col_f));
     for (uint32_t i = 0; i < VGCX_MAX_LIGHTS; ++i) {
         st->lights[i].a0 = 1.0f;
         st->lights[i].k0 = 1.0f;
@@ -129,6 +140,8 @@ void vgcx_state_reset_defaults(VgcxState *st) {
         st->texgen[t].manual_scale = false;
         st->texgen[t].s_scale      = 1u;
         st->texgen[t].t_scale      = 1u;
+        st->texgen_inv_s[t]        = 1.0f;
+        st->texgen_inv_t[t]        = 1.0f;
     }
 
     st->num_tev_stages = 1u;
@@ -220,6 +233,13 @@ void vgcx_state_reset_defaults(VgcxState *st) {
             st->layout.vat[f][VGCX_VA_TEX0 + t] = (VgcxVatAttr){ VGCX_TEX_ST, VGCX_F32, 0u };
         }
     }
+#ifndef VITAGCX_HOST_ONLY
+    st->shader_state_dirty = true;
+    st->pipe_state_dirty   = true;
+    st->cached_active_prog = NULL;
+    st->cached_pipe        = NULL;
+    st->last_bound_pipe    = NULL;
+#endif
 }
 
 /* =========================================================================
@@ -272,6 +292,10 @@ void vgcx_set_projection(const VgxMtx44 mtx, VgcxProjectionType type) {
 }
 
 void vgcx_set_viewport(float left, float top, float wd, float ht, float nearz, float farz) {
+    if (g_vgcx.vp_x == left && g_vgcx.vp_y == top && g_vgcx.vp_w == wd &&
+        g_vgcx.vp_h == ht && g_vgcx.vp_near == nearz && g_vgcx.vp_far == farz) {
+        return;
+    }
     g_vgcx.vp_x    = left;
     g_vgcx.vp_y    = top;
     g_vgcx.vp_w    = wd;
@@ -282,6 +306,9 @@ void vgcx_set_viewport(float left, float top, float wd, float ht, float nearz, f
 }
 
 void vgcx_set_scissor(uint32_t left, uint32_t top, uint32_t wd, uint32_t ht) {
+    if (g_vgcx.sc_x == left && g_vgcx.sc_y == top && g_vgcx.sc_w == wd && g_vgcx.sc_h == ht) {
+        return;
+    }
     g_vgcx.sc_x = left;
     g_vgcx.sc_y = top;
     g_vgcx.sc_w = wd;
@@ -290,6 +317,7 @@ void vgcx_set_scissor(uint32_t left, uint32_t top, uint32_t wd, uint32_t ht) {
 }
 
 void vgcx_set_scissor_box_offset(int32_t x_off, int32_t y_off) {
+    if (g_vgcx.sc_ox == x_off && g_vgcx.sc_oy == y_off) return;
     g_vgcx.sc_ox = x_off;
     g_vgcx.sc_oy = y_off;
     vgcx_apply_viewport_and_scissor();
@@ -341,43 +369,97 @@ void vgcx_load_tex_mtx_imm(const VgxMtx34 mtx, uint32_t idx, VgcxTexMtxType type
  * ========================================================================= */
 
 void vgcx_set_num_chans(uint8_t num_chans) {
-    g_vgcx.num_chans = (num_chans <= VGCX_MAX_CHANS) ? num_chans : VGCX_MAX_CHANS;
+    uint8_t nc = (num_chans <= VGCX_MAX_CHANS) ? num_chans : VGCX_MAX_CHANS;
+    if (g_vgcx.num_chans != nc) {
+        g_vgcx.num_chans = nc;
+        VGCX_MARK_SHADER_DIRTY();
+    }
 }
 
 void vgcx_set_chan_ctrl(VgcxChannelID chan, bool enable, VgcxColorSrc amb_src, VgcxColorSrc mat_src,
                        uint32_t light_mask, VgcxDiffuseFn diff_fn, VgcxAttnFn attn_fn) {
     VgcxChanCtrl ctrl = { enable, amb_src, mat_src, light_mask & 0xFFu, diff_fn, attn_fn };
+    bool changed = false;
     switch (chan) {
-    case VGCX_COLOR0:   g_vgcx.color_ctrl[0] = ctrl; break;
-    case VGCX_COLOR1:   g_vgcx.color_ctrl[1] = ctrl; break;
-    case VGCX_ALPHA0:   g_vgcx.alpha_ctrl[0] = ctrl; break;
-    case VGCX_ALPHA1:   g_vgcx.alpha_ctrl[1] = ctrl; break;
-    case VGCX_COLOR0A0: g_vgcx.color_ctrl[0] = ctrl; g_vgcx.alpha_ctrl[0] = ctrl; break;
-    case VGCX_COLOR1A1: g_vgcx.color_ctrl[1] = ctrl; g_vgcx.alpha_ctrl[1] = ctrl; break;
-    default: break;
+    case VGCX_COLOR0:
+        if (memcmp(&g_vgcx.color_ctrl[0], &ctrl, sizeof(ctrl)) != 0) { g_vgcx.color_ctrl[0] = ctrl; changed = true; }
+        break;
+    case VGCX_COLOR1:
+        if (memcmp(&g_vgcx.color_ctrl[1], &ctrl, sizeof(ctrl)) != 0) { g_vgcx.color_ctrl[1] = ctrl; changed = true; }
+        break;
+    case VGCX_ALPHA0:
+        if (memcmp(&g_vgcx.alpha_ctrl[0], &ctrl, sizeof(ctrl)) != 0) { g_vgcx.alpha_ctrl[0] = ctrl; changed = true; }
+        break;
+    case VGCX_ALPHA1:
+        if (memcmp(&g_vgcx.alpha_ctrl[1], &ctrl, sizeof(ctrl)) != 0) { g_vgcx.alpha_ctrl[1] = ctrl; changed = true; }
+        break;
+    case VGCX_COLOR0A0:
+        if (memcmp(&g_vgcx.color_ctrl[0], &ctrl, sizeof(ctrl)) != 0) { g_vgcx.color_ctrl[0] = ctrl; changed = true; }
+        if (memcmp(&g_vgcx.alpha_ctrl[0], &ctrl, sizeof(ctrl)) != 0) { g_vgcx.alpha_ctrl[0] = ctrl; changed = true; }
+        break;
+    case VGCX_COLOR1A1:
+        if (memcmp(&g_vgcx.color_ctrl[1], &ctrl, sizeof(ctrl)) != 0) { g_vgcx.color_ctrl[1] = ctrl; changed = true; }
+        if (memcmp(&g_vgcx.alpha_ctrl[1], &ctrl, sizeof(ctrl)) != 0) { g_vgcx.alpha_ctrl[1] = ctrl; changed = true; }
+        break;
+    default: return;
     }
+    if (changed) VGCX_MARK_SHADER_DIRTY();
 }
 
 void vgcx_set_chan_amb_color(VgcxChannelID chan, VgcxColor color) {
+    const float inv255 = 1.0f / 255.0f;
     switch (chan) {
-    case VGCX_COLOR0:   g_vgcx.chan_amb[0].r = color.r; g_vgcx.chan_amb[0].g = color.g; g_vgcx.chan_amb[0].b = color.b; break;
-    case VGCX_ALPHA0:   g_vgcx.chan_amb[0].a = color.a; break;
-    case VGCX_COLOR0A0: g_vgcx.chan_amb[0] = color; break;
-    case VGCX_COLOR1:   g_vgcx.chan_amb[1].r = color.r; g_vgcx.chan_amb[1].g = color.g; g_vgcx.chan_amb[1].b = color.b; break;
-    case VGCX_ALPHA1:   g_vgcx.chan_amb[1].a = color.a; break;
-    case VGCX_COLOR1A1: g_vgcx.chan_amb[1] = color; break;
+    case VGCX_COLOR0:
+        g_vgcx.chan_amb[0].r = color.r; g_vgcx.chan_amb[0].g = color.g; g_vgcx.chan_amb[0].b = color.b;
+        g_vgcx.chan_amb_f[0][0] = color.r * inv255; g_vgcx.chan_amb_f[0][1] = color.g * inv255; g_vgcx.chan_amb_f[0][2] = color.b * inv255;
+        break;
+    case VGCX_ALPHA0:
+        g_vgcx.chan_amb[0].a = color.a; g_vgcx.chan_amb_f[0][3] = color.a * inv255;
+        break;
+    case VGCX_COLOR0A0:
+        g_vgcx.chan_amb[0] = color;
+        g_vgcx.chan_amb_f[0][0] = color.r * inv255; g_vgcx.chan_amb_f[0][1] = color.g * inv255; g_vgcx.chan_amb_f[0][2] = color.b * inv255; g_vgcx.chan_amb_f[0][3] = color.a * inv255;
+        break;
+    case VGCX_COLOR1:
+        g_vgcx.chan_amb[1].r = color.r; g_vgcx.chan_amb[1].g = color.g; g_vgcx.chan_amb[1].b = color.b;
+        g_vgcx.chan_amb_f[1][0] = color.r * inv255; g_vgcx.chan_amb_f[1][1] = color.g * inv255; g_vgcx.chan_amb_f[1][2] = color.b * inv255;
+        break;
+    case VGCX_ALPHA1:
+        g_vgcx.chan_amb[1].a = color.a; g_vgcx.chan_amb_f[1][3] = color.a * inv255;
+        break;
+    case VGCX_COLOR1A1:
+        g_vgcx.chan_amb[1] = color;
+        g_vgcx.chan_amb_f[1][0] = color.r * inv255; g_vgcx.chan_amb_f[1][1] = color.g * inv255; g_vgcx.chan_amb_f[1][2] = color.b * inv255; g_vgcx.chan_amb_f[1][3] = color.a * inv255;
+        break;
     default: break;
     }
 }
 
 void vgcx_set_chan_mat_color(VgcxChannelID chan, VgcxColor color) {
+    const float inv255 = 1.0f / 255.0f;
     switch (chan) {
-    case VGCX_COLOR0:   g_vgcx.chan_mat[0].r = color.r; g_vgcx.chan_mat[0].g = color.g; g_vgcx.chan_mat[0].b = color.b; break;
-    case VGCX_ALPHA0:   g_vgcx.chan_mat[0].a = color.a; break;
-    case VGCX_COLOR0A0: g_vgcx.chan_mat[0] = color; break;
-    case VGCX_COLOR1:   g_vgcx.chan_mat[1].r = color.r; g_vgcx.chan_mat[1].g = color.g; g_vgcx.chan_mat[1].b = color.b; break;
-    case VGCX_ALPHA1:   g_vgcx.chan_mat[1].a = color.a; break;
-    case VGCX_COLOR1A1: g_vgcx.chan_mat[1] = color; break;
+    case VGCX_COLOR0:
+        g_vgcx.chan_mat[0].r = color.r; g_vgcx.chan_mat[0].g = color.g; g_vgcx.chan_mat[0].b = color.b;
+        g_vgcx.chan_mat_f[0][0] = color.r * inv255; g_vgcx.chan_mat_f[0][1] = color.g * inv255; g_vgcx.chan_mat_f[0][2] = color.b * inv255;
+        break;
+    case VGCX_ALPHA0:
+        g_vgcx.chan_mat[0].a = color.a; g_vgcx.chan_mat_f[0][3] = color.a * inv255;
+        break;
+    case VGCX_COLOR0A0:
+        g_vgcx.chan_mat[0] = color;
+        g_vgcx.chan_mat_f[0][0] = color.r * inv255; g_vgcx.chan_mat_f[0][1] = color.g * inv255; g_vgcx.chan_mat_f[0][2] = color.b * inv255; g_vgcx.chan_mat_f[0][3] = color.a * inv255;
+        break;
+    case VGCX_COLOR1:
+        g_vgcx.chan_mat[1].r = color.r; g_vgcx.chan_mat[1].g = color.g; g_vgcx.chan_mat[1].b = color.b;
+        g_vgcx.chan_mat_f[1][0] = color.r * inv255; g_vgcx.chan_mat_f[1][1] = color.g * inv255; g_vgcx.chan_mat_f[1][2] = color.b * inv255;
+        break;
+    case VGCX_ALPHA1:
+        g_vgcx.chan_mat[1].a = color.a; g_vgcx.chan_mat_f[1][3] = color.a * inv255;
+        break;
+    case VGCX_COLOR1A1:
+        g_vgcx.chan_mat[1] = color;
+        g_vgcx.chan_mat_f[1][0] = color.r * inv255; g_vgcx.chan_mat_f[1][1] = color.g * inv255; g_vgcx.chan_mat_f[1][2] = color.b * inv255; g_vgcx.chan_mat_f[1][3] = color.a * inv255;
+        break;
     default: break;
     }
 }
@@ -495,7 +577,12 @@ void vgcx_load_light_obj_imm(const VgcxLightObj *obj, VgcxLightID light) {
     if (!obj) return;
     for (uint32_t i = 0; i < VGCX_MAX_LIGHTS; ++i) {
         if ((uint32_t)light == (1u << i)) {
+            const float inv255 = 1.0f / 255.0f;
             g_vgcx.lights[i] = *obj;
+            g_vgcx.light_col_f[i][0] = (float)obj->color.r * inv255;
+            g_vgcx.light_col_f[i][1] = (float)obj->color.g * inv255;
+            g_vgcx.light_col_f[i][2] = (float)obj->color.b * inv255;
+            g_vgcx.light_col_f[i][3] = (float)obj->color.a * inv255;
             return;
         }
     }
@@ -506,13 +593,25 @@ void vgcx_load_light_obj_imm(const VgcxLightObj *obj, VgcxLightID light) {
  * ========================================================================= */
 
 void vgcx_set_num_tex_gens(uint8_t num_tex_gens) {
-    g_vgcx.num_tex_gens = (num_tex_gens <= VGCX_MAX_TEX_COORDS) ? num_tex_gens : VGCX_MAX_TEX_COORDS;
+    uint8_t nt = (num_tex_gens <= VGCX_MAX_TEX_COORDS) ? num_tex_gens : VGCX_MAX_TEX_COORDS;
+    if (g_vgcx.num_tex_gens != nt) {
+        g_vgcx.num_tex_gens = nt;
+        VGCX_MARK_SHADER_DIRTY();
+    }
 }
 
 void vgcx_set_tex_coord_gen2(VgcxTexCoordID dst_coord, VgcxTexGenType func, VgcxTexGenSrc src_param,
                             uint32_t mtx, bool normalize, uint32_t postmtx) {
     if ((uint32_t)dst_coord >= VGCX_MAX_TEX_COORDS) return;
     VgcxTexGenState *tg = &g_vgcx.texgen[dst_coord];
+    bool old_id = (tg->mtx == VGCX_IDENTITY);
+    bool new_id = (mtx == VGCX_IDENTITY);
+    bool old_dp = (tg->postmtx >= VGCX_PTTEXMTX0 && tg->postmtx < VGCX_PTIDENTITY);
+    bool new_dp = (postmtx >= VGCX_PTTEXMTX0 && postmtx < VGCX_PTIDENTITY);
+    if (tg->func != func || tg->src != src_param || old_id != new_id ||
+        old_dp != new_dp || (new_dp && tg->normalize != normalize)) {
+        VGCX_MARK_SHADER_DIRTY();
+    }
     tg->func      = func;
     tg->src       = src_param;
     tg->mtx       = mtx;
@@ -522,15 +621,23 @@ void vgcx_set_tex_coord_gen2(VgcxTexCoordID dst_coord, VgcxTexGenType func, Vgcx
 
 void vgcx_set_tex_coord_scale_manually(VgcxTexCoordID coord, bool enable, uint16_t s_scale, uint16_t t_scale) {
     if ((uint32_t)coord >= VGCX_MAX_TEX_COORDS) return;
+    uint16_t ss = s_scale ? s_scale : 1u;
+    uint16_t ts = t_scale ? t_scale : 1u;
+    if (g_vgcx.texgen[coord].manual_scale != enable) VGCX_MARK_SHADER_DIRTY();
     g_vgcx.texgen[coord].manual_scale = enable;
-    g_vgcx.texgen[coord].s_scale      = s_scale ? s_scale : 1u;
-    g_vgcx.texgen[coord].t_scale      = t_scale ? t_scale : 1u;
+    g_vgcx.texgen[coord].s_scale      = ss;
+    g_vgcx.texgen[coord].t_scale      = ts;
+    g_vgcx.texgen_inv_s[coord]        = enable ? (1.0f / (float)ss) : 1.0f;
+    g_vgcx.texgen_inv_t[coord]        = enable ? (1.0f / (float)ts) : 1.0f;
 }
 
 void vgcx_set_num_tev_stages(uint8_t num_stages) {
     if (num_stages == 0u) num_stages = 1u;
     if (num_stages > VGCX_MAX_TEV_STAGES) num_stages = VGCX_MAX_TEV_STAGES;
-    g_vgcx.num_tev_stages = num_stages;
+    if (g_vgcx.num_tev_stages != num_stages) {
+        g_vgcx.num_tev_stages = num_stages;
+        VGCX_MARK_SHADER_DIRTY();
+    }
 }
 
 void vgcx_set_tev_op(VgcxTevStageID stage, VgcxTevMode mode) {
@@ -567,47 +674,67 @@ void vgcx_set_tev_op(VgcxTevStageID stage, VgcxTevMode mode) {
 
 void vgcx_set_tev_order(VgcxTevStageID stage, VgcxTexCoordID coord, VgcxTexMapID map, VgcxChannelID color) {
     if ((uint32_t)stage >= VGCX_MAX_TEV_STAGES) return;
-    g_vgcx.tev[stage].coord = coord;
-    g_vgcx.tev[stage].map   = map;
-    g_vgcx.tev[stage].chan  = color;
+    VgcxTevStageState *ts = &g_vgcx.tev[stage];
+    if (ts->coord != coord || ts->map != map || ts->chan != color) {
+        ts->coord = coord;
+        ts->map   = map;
+        ts->chan  = color;
+        VGCX_MARK_SHADER_DIRTY();
+    }
 }
 
 void vgcx_set_tev_color_in(VgcxTevStageID stage, VgcxTevColorArg a, VgcxTevColorArg b,
                           VgcxTevColorArg c, VgcxTevColorArg d) {
     if ((uint32_t)stage >= VGCX_MAX_TEV_STAGES) return;
-    g_vgcx.tev[stage].c_in[0] = a;
-    g_vgcx.tev[stage].c_in[1] = b;
-    g_vgcx.tev[stage].c_in[2] = c;
-    g_vgcx.tev[stage].c_in[3] = d;
+    VgcxTevStageState *ts = &g_vgcx.tev[stage];
+    if (ts->c_in[0] != a || ts->c_in[1] != b || ts->c_in[2] != c || ts->c_in[3] != d) {
+        ts->c_in[0] = a;
+        ts->c_in[1] = b;
+        ts->c_in[2] = c;
+        ts->c_in[3] = d;
+        VGCX_MARK_SHADER_DIRTY();
+    }
 }
 
 void vgcx_set_tev_color_op(VgcxTevStageID stage, VgcxTevOp op, VgcxTevBias bias, VgcxTevScale scale,
                           bool clamp, VgcxTevRegID out_reg) {
     if ((uint32_t)stage >= VGCX_MAX_TEV_STAGES) return;
-    g_vgcx.tev[stage].c_op    = op;
-    g_vgcx.tev[stage].c_bias  = bias;
-    g_vgcx.tev[stage].c_scale = scale;
-    g_vgcx.tev[stage].c_clamp = clamp;
-    g_vgcx.tev[stage].c_reg   = out_reg;
+    VgcxTevStageState *ts = &g_vgcx.tev[stage];
+    if (ts->c_op != op || ts->c_bias != bias || ts->c_scale != scale || ts->c_clamp != clamp || ts->c_reg != out_reg) {
+        ts->c_op    = op;
+        ts->c_bias  = bias;
+        ts->c_scale = scale;
+        ts->c_clamp = clamp;
+        ts->c_reg   = out_reg;
+        VGCX_MARK_SHADER_DIRTY();
+    }
 }
 
 void vgcx_set_tev_alpha_in(VgcxTevStageID stage, VgcxTevAlphaArg a, VgcxTevAlphaArg b,
                           VgcxTevAlphaArg c, VgcxTevAlphaArg d) {
     if ((uint32_t)stage >= VGCX_MAX_TEV_STAGES) return;
-    g_vgcx.tev[stage].a_in[0] = a;
-    g_vgcx.tev[stage].a_in[1] = b;
-    g_vgcx.tev[stage].a_in[2] = c;
-    g_vgcx.tev[stage].a_in[3] = d;
+    VgcxTevStageState *ts = &g_vgcx.tev[stage];
+    if (ts->a_in[0] != a || ts->a_in[1] != b || ts->a_in[2] != c || ts->a_in[3] != d) {
+        ts->a_in[0] = a;
+        ts->a_in[1] = b;
+        ts->a_in[2] = c;
+        ts->a_in[3] = d;
+        VGCX_MARK_SHADER_DIRTY();
+    }
 }
 
 void vgcx_set_tev_alpha_op(VgcxTevStageID stage, VgcxTevOp op, VgcxTevBias bias, VgcxTevScale scale,
                           bool clamp, VgcxTevRegID out_reg) {
     if ((uint32_t)stage >= VGCX_MAX_TEV_STAGES) return;
-    g_vgcx.tev[stage].a_op    = op;
-    g_vgcx.tev[stage].a_bias  = bias;
-    g_vgcx.tev[stage].a_scale = scale;
-    g_vgcx.tev[stage].a_clamp = clamp;
-    g_vgcx.tev[stage].a_reg   = out_reg;
+    VgcxTevStageState *ts = &g_vgcx.tev[stage];
+    if (ts->a_op != op || ts->a_bias != bias || ts->a_scale != scale || ts->a_clamp != clamp || ts->a_reg != out_reg) {
+        ts->a_op    = op;
+        ts->a_bias  = bias;
+        ts->a_scale = scale;
+        ts->a_clamp = clamp;
+        ts->a_reg   = out_reg;
+        VGCX_MARK_SHADER_DIRTY();
+    }
 }
 
 void vgcx_set_tev_color(VgcxTevRegID reg, VgcxColor color) {
@@ -644,17 +771,24 @@ void vgcx_set_tev_kalpha_sel(VgcxTevStageID stage, VgcxTevKAlphaSel sel) {
 
 void vgcx_set_tev_swap_mode(VgcxTevStageID stage, VgcxTevSwapSel ras_sel, VgcxTevSwapSel tex_sel) {
     if ((uint32_t)stage >= VGCX_MAX_TEV_STAGES) return;
-    g_vgcx.tev[stage].ras_swap = ras_sel;
-    g_vgcx.tev[stage].tex_swap = tex_sel;
+    if (g_vgcx.tev[stage].ras_swap != ras_sel || g_vgcx.tev[stage].tex_swap != tex_sel) {
+        g_vgcx.tev[stage].ras_swap = ras_sel;
+        g_vgcx.tev[stage].tex_swap = tex_sel;
+        VGCX_MARK_SHADER_DIRTY();
+    }
 }
 
 void vgcx_set_tev_swap_mode_table(VgcxTevSwapSel table, VgcxTevColorChan r, VgcxTevColorChan g,
                                  VgcxTevColorChan b, VgcxTevColorChan a) {
     if ((uint32_t)table >= VGCX_MAX_TEV_SWAP_TABLES) return;
-    g_vgcx.swap_table[table][0] = (uint8_t)r;
-    g_vgcx.swap_table[table][1] = (uint8_t)g;
-    g_vgcx.swap_table[table][2] = (uint8_t)b;
-    g_vgcx.swap_table[table][3] = (uint8_t)a;
+    uint8_t *t = g_vgcx.swap_table[table];
+    if (t[0] != (uint8_t)r || t[1] != (uint8_t)g || t[2] != (uint8_t)b || t[3] != (uint8_t)a) {
+        t[0] = (uint8_t)r;
+        t[1] = (uint8_t)g;
+        t[2] = (uint8_t)b;
+        t[3] = (uint8_t)a;
+        VGCX_MARK_SHADER_DIRTY();
+    }
 }
 
 /* =========================================================================
@@ -663,11 +797,16 @@ void vgcx_set_tev_swap_mode_table(VgcxTevSwapSel table, VgcxTevColorChan r, Vgcx
 
 void vgcx_set_alpha_compare(VgcxCompare comp0, uint8_t ref0, VgcxAlphaOp op,
                            VgcxCompare comp1, uint8_t ref1) {
-    g_vgcx.alpha_comp0 = comp0;
-    g_vgcx.alpha_ref0  = ref0;
-    g_vgcx.alpha_op    = op;
-    g_vgcx.alpha_comp1 = comp1;
-    g_vgcx.alpha_ref1  = ref1;
+    if (g_vgcx.alpha_comp0 != comp0 || g_vgcx.alpha_op != op || g_vgcx.alpha_comp1 != comp1) {
+        VGCX_MARK_SHADER_DIRTY();
+    }
+    g_vgcx.alpha_comp0   = comp0;
+    g_vgcx.alpha_ref0    = ref0;
+    g_vgcx.alpha_op      = op;
+    g_vgcx.alpha_comp1   = comp1;
+    g_vgcx.alpha_ref1    = ref1;
+    g_vgcx.alpha_ref_f[0] = (float)ref0 * (1.0f / 255.0f);
+    g_vgcx.alpha_ref_f[1] = (float)ref1 * (1.0f / 255.0f);
 }
 
 void vgcx_set_z_mode(bool compare_enable, VgcxCompare func, bool update_enable) {
@@ -681,6 +820,7 @@ void vgcx_set_z_comp_loc(bool before_tex) {
 }
 
 void vgcx_set_z_texture(VgcxZTexOp op, VgcxTexFmt fmt, uint32_t bias) {
+    if (g_vgcx.ztex_op != op) VGCX_MARK_SHADER_DIRTY();
     g_vgcx.ztex_op   = op;
     g_vgcx.ztex_fmt  = fmt;
     g_vgcx.ztex_bias = bias & 0x00FFFFFFu;
@@ -688,16 +828,32 @@ void vgcx_set_z_texture(VgcxZTexOp op, VgcxTexFmt fmt, uint32_t bias) {
 
 void vgcx_set_blend_mode(VgcxBlendMode type, VgcxBlendFactor src_factor,
                         VgcxBlendFactor dst_factor, VgcxLogicOp op) {
-    g_vgcx.blend_mode = type;
-    g_vgcx.blend_src  = src_factor;
-    g_vgcx.blend_dst  = dst_factor;
-    g_vgcx.logic_op   = op;
+    if (g_vgcx.blend_mode != type || g_vgcx.blend_src != src_factor ||
+        g_vgcx.blend_dst != dst_factor || g_vgcx.logic_op != op) {
+        g_vgcx.blend_mode = type;
+        g_vgcx.blend_src  = src_factor;
+        g_vgcx.blend_dst  = dst_factor;
+        g_vgcx.logic_op   = op;
+        VGCX_MARK_PIPE_DIRTY();
+    }
 }
 
-void vgcx_set_color_update(bool enable) { g_vgcx.color_update = enable; }
-void vgcx_set_alpha_update(bool enable) { g_vgcx.alpha_update = enable; }
+void vgcx_set_color_update(bool enable) {
+    if (g_vgcx.color_update != enable) {
+        g_vgcx.color_update = enable;
+        VGCX_MARK_PIPE_DIRTY();
+    }
+}
+
+void vgcx_set_alpha_update(bool enable) {
+    if (g_vgcx.alpha_update != enable) {
+        g_vgcx.alpha_update = enable;
+        VGCX_MARK_PIPE_DIRTY();
+    }
+}
 
 void vgcx_set_dst_alpha(bool enable, uint8_t alpha) {
+    if (g_vgcx.dst_alpha_enable != enable) VGCX_MARK_SHADER_DIRTY();
     g_vgcx.dst_alpha_enable = enable;
     g_vgcx.dst_alpha_val    = alpha;
 }
@@ -705,12 +861,19 @@ void vgcx_set_dst_alpha(bool enable, uint8_t alpha) {
 void vgcx_set_cull_mode(VgcxCullMode mode) { g_vgcx.cull_mode = mode; }
 
 void vgcx_set_fog(VgcxFogType type, float startz, float endz, float nearz, float farz, VgcxColor color) {
+    if (g_vgcx.fog_type != type) VGCX_MARK_SHADER_DIRTY();
     g_vgcx.fog_type  = type;
     g_vgcx.fog_start = startz;
     g_vgcx.fog_end   = endz;
     g_vgcx.fog_near  = nearz;
     g_vgcx.fog_far   = farz;
     g_vgcx.fog_color = color;
+    float range = endz - startz;
+    g_vgcx.fog_inv_range  = (fabsf(range) > 1e-6f) ? (1.0f / range) : 0.0f;
+    g_vgcx.fog_color_f[0] = (float)color.r * (1.0f / 255.0f);
+    g_vgcx.fog_color_f[1] = (float)color.g * (1.0f / 255.0f);
+    g_vgcx.fog_color_f[2] = (float)color.b * (1.0f / 255.0f);
+    g_vgcx.fog_color_f[3] = (float)color.a * (1.0f / 255.0f);
 }
 
 void vgcx_set_line_width(uint8_t width, uint32_t tex_offsets) {
@@ -888,7 +1051,8 @@ void vgcx_end(void) {
 
 void vgcx_matrix_index_1u8(uint8_t idx) {
     if (!g_vgcx.imm_active) return;
-    if (!g_vgcx.imm_cur_started) imm_start_vertex();
+    /* PNMTXIDX is always the first attribute of a GX vertex when enabled, so it opens a new vertex. */
+    imm_start_vertex();
     uint8_t slot = (uint8_t)(idx / 3u);
     if (slot < VGCX_MAX_POS_MTX) g_vgcx.imm_cur.pnmtx = slot;
 }

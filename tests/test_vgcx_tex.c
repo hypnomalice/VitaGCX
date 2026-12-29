@@ -97,11 +97,21 @@ static void test_paletted_and_tlut(void) {
     assert(out[0] == 255 && out[1] == 0 && out[2] == 0 && out[3] == 255);
     assert(out[4] == 0 && out[5] == 255 && out[6] == 0 && out[7] == 255);
 
+    /* Native SGX543 P4 untile: even pixel(0,0)=1 in low nibble, odd pixel(1,0)=2 in high nibble -> 0x21 */
+    uint8_t p4[4 * 8];
+    assert(vgcx_tex_untile_c4_p4(c4, 8, 8, p4) == VGCX_OK);
+    assert(p4[0] == 0x21u);
+
     /* C8: pixel(0,0)=3(blue) */
     uint8_t c8[32] = { 0 };
     c8[0] = 3u;
     assert(vgcx_tex_decode_rgba8(c8, VGCX_TF_C8, 8, 4, pal, 4, out) == VGCX_OK);
     assert(out[0] == 0 && out[1] == 0 && out[2] == 255 && out[3] == 255);
+
+    /* Native SGX543 P8 untile */
+    uint8_t p8[8 * 4];
+    assert(vgcx_tex_untile_c8_p8(c8, 8, 4, p8) == VGCX_OK);
+    assert(p8[0] == 3u && p8[1] == 0u);
 
     /* C14X2: big-endian 14-bit index 2 (green) */
     uint8_t c14[32] = { 0 };

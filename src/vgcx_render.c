@@ -14,11 +14,13 @@ static void resolve_vert_uniforms(VgcxShaderProgram *p, const VgxmShader *vs) {
     p->u_chan_amb   = vgxm_shader_uniform(vs, "u_chan_amb");
     p->u_light_pos  = vgxm_shader_uniform(vs, "u_light_pos");
     p->u_light_dir  = vgxm_shader_uniform(vs, "u_light_dir");
-    p->u_light_col  = vgxm_shader_uniform(vs, "u_light_col");
-    p->u_light_attn = vgxm_shader_uniform(vs, "u_light_attn");
-    p->u_texgen_cfg = vgxm_shader_uniform(vs, "u_texgen_cfg");
-    p->u_texmtx     = vgxm_shader_uniform(vs, "u_texmtx");
-    p->u_fog_params = vgxm_shader_uniform(vs, "u_fog_params");
+    p->u_light_col   = vgxm_shader_uniform(vs, "u_light_col");
+    p->u_light_attn  = vgxm_shader_uniform(vs, "u_light_attn");
+    p->u_light_attn2 = vgxm_shader_uniform(vs, "u_light_attn2");
+    p->u_texgen_cfg  = vgxm_shader_uniform(vs, "u_texgen_cfg");
+    p->u_texmtx      = vgxm_shader_uniform(vs, "u_texmtx");
+    p->u_postmtx     = vgxm_shader_uniform(vs, "u_postmtx");
+    p->u_fog_params  = vgxm_shader_uniform(vs, "u_fog_params");
 }
 
 static void resolve_frag_uniforms(VgcxShaderProgram *p, const VgxmShader *fs) {
@@ -34,6 +36,10 @@ static void resolve_frag_uniforms(VgcxShaderProgram *p, const VgxmShader *fs) {
     p->u_alpha_cfg    = vgxm_shader_uniform(fs, "u_alpha_cfg");
     p->u_fog_color    = vgxm_shader_uniform(fs, "u_fog_color");
     p->u_ztex_cfg     = vgxm_shader_uniform(fs, "u_ztex_cfg");
+    p->has_frag_uniforms = p->u_tev_meta.param || p->u_tev_order.param || p->u_tev_cin.param ||
+                           p->u_tev_cop.param || p->u_tev_ain.param || p->u_tev_aop.param ||
+                           p->u_tev_reg_init.param || p->u_tev_kcolor.param || p->u_tev_swap.param ||
+                           p->u_alpha_cfg.param || p->u_fog_color.param || p->u_ztex_cfg.param;
 }
 
 static bool load_program_slot(VgxmBank *bank, VgcxShaderProgram *p,
@@ -80,7 +86,7 @@ VgcxResult vgcx_render_init(void) {
         return VGCX_ERR_OUT_OF_MEMORY;
     }
 
-    g_vgcx.pipe_cap = g_vgcx.desc.pipeline_cache_capacity ? g_vgcx.desc.pipeline_cache_capacity : 128u;
+    g_vgcx.pipe_cap = g_vgcx.desc.pipeline_cache_capacity ? g_vgcx.desc.pipeline_cache_capacity : 512u;
     g_vgcx.tex_cap  = g_vgcx.desc.tex_cache_capacity      ? g_vgcx.desc.tex_cache_capacity      : 256u;
     g_vgcx.dl_cap   = g_vgcx.desc.dl_cache_capacity       ? g_vgcx.desc.dl_cache_capacity       : 256u;
 
@@ -91,6 +97,10 @@ VgcxResult vgcx_render_init(void) {
         vgcx_render_shutdown();
         return VGCX_ERR_OUT_OF_MEMORY;
     }
+
+    memset(g_vgcx.spec_vhash_tab, -1, sizeof(g_vgcx.spec_vhash_tab));
+    memset(g_vgcx.spec_fhash_tab, -1, sizeof(g_vgcx.spec_fhash_tab));
+    memset(g_vgcx.pipe_hash_tab,  -1, sizeof(g_vgcx.pipe_hash_tab));
 
     return VGCX_OK;
 }
@@ -119,6 +129,27 @@ void vgcx_dl_cache_invalidate_all(void) {
     }
 }
 
+static uint32_t hash_pipe_key(const VgcxPipelineKey *k) {
+    uint64_t h = k->vhash ^ (k->fhash * 0x9E3779B97F4A7C15ULL);
+    uint64_t meta = ((uint64_t)k->tier) | ((uint64_t)k->blend_mode << 8) |
+                    ((uint64_t)k->blend_src << 16) | ((uint64_t)k->blend_dst << 24) |
+                    ((uint64_t)k->logic_op << 32) | ((uint64_t)k->color_mask << 40) |
+                    ((uint64_t)k->prim_kind << 48) | ((uint64_t)k->idx_u32 << 56);
+    h ^= meta * 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 30;
+    h *= 0x94D049BB133111EBULL;
+    return (uint32_t)(h ^ (h >> 31));
+}
+
+static void pipe_hash_rebuild(void) {
+    memset(g_vgcx.pipe_hash_tab, -1, sizeof(g_vgcx.pipe_hash_tab));
+    for (uint32_t i = 0; i < g_vgcx.pipe_count; ++i) {
+        uint32_t slot = hash_pipe_key(&g_vgcx.pipe_cache[i].key) & 1023u;
+        while (g_vgcx.pipe_hash_tab[slot] >= 0) slot = (slot + 1u) & 1023u;
+        g_vgcx.pipe_hash_tab[slot] = (int16_t)i;
+    }
+}
+
 void vgcx_shadergen_unload_bank(void) {
     if (!g_vgcx.initialized && !g_vgcx.spec_bank) return;
     /* Purge specialized pipelines from pipe_cache first */
@@ -133,6 +164,7 @@ void vgcx_shadergen_unload_bank(void) {
             }
         }
         g_vgcx.pipe_count = dst;
+        pipe_hash_rebuild();
     }
     for (uint32_t i = 0; i < VGCX_SPEC_CACHE_CAP; ++i) {
         if (g_vgcx.spec_vcache[i].shader) vgxm_shader_destroy(g_vgcx.spec_vcache[i].shader);
@@ -140,12 +172,19 @@ void vgcx_shadergen_unload_bank(void) {
     }
     memset(g_vgcx.spec_vcache, 0, sizeof(g_vgcx.spec_vcache));
     memset(g_vgcx.spec_fcache, 0, sizeof(g_vgcx.spec_fcache));
+    memset(g_vgcx.spec_vhash_tab, -1, sizeof(g_vgcx.spec_vhash_tab));
+    memset(g_vgcx.spec_fhash_tab, -1, sizeof(g_vgcx.spec_fhash_tab));
     g_vgcx.spec_vcount = 0u;
     g_vgcx.spec_fcount = 0u;
     if (g_vgcx.spec_bank) {
         vgxm_bank_destroy(g_vgcx.spec_bank);
         g_vgcx.spec_bank = NULL;
     }
+    g_vgcx.shader_state_dirty = true;
+    g_vgcx.pipe_state_dirty   = true;
+    g_vgcx.cached_active_prog = NULL;
+    g_vgcx.cached_pipe        = NULL;
+    g_vgcx.last_bound_pipe    = NULL;
 }
 
 VgcxResult vgcx_shadergen_load_bank_file(const char *path) {
@@ -173,6 +212,8 @@ void vgcx_shadergen_enable_miss_dump(const char *dump_dir) {
     }
     snprintf(g_vgcx.miss_dump_dir, sizeof(g_vgcx.miss_dump_dir), "%s", dump_dir);
     g_vgcx.dumped_count = 0u;
+    g_vgcx.shader_state_dirty = true;
+    g_vgcx.pipe_state_dirty   = true;
 }
 
 void vgcx_shadergen_enable_runtime_cg(const char *cache_dir) {
@@ -181,6 +222,22 @@ void vgcx_shadergen_enable_runtime_cg(const char *cache_dir) {
         return;
     }
     snprintf(g_vgcx.runtime_cg_dir, sizeof(g_vgcx.runtime_cg_dir), "%s", cache_dir);
+    g_vgcx.shader_state_dirty = true;
+    g_vgcx.pipe_state_dirty   = true;
+}
+
+void vgcx_shadergen_set_miss_callback(VgcxShaderMissFn fn, void *user) {
+    g_vgcx.spec_miss_cb   = fn;
+    g_vgcx.spec_miss_user = user;
+    g_vgcx.shader_state_dirty = true;
+    g_vgcx.pipe_state_dirty   = true;
+}
+
+void vgcx_shadergen_set_lookup_callback(VgcxShaderLookupFn fn, void *user) {
+    g_vgcx.spec_lookup_cb   = fn;
+    g_vgcx.spec_lookup_user = user;
+    g_vgcx.shader_state_dirty = true;
+    g_vgcx.pipe_state_dirty   = true;
 }
 
 void vgcx_render_shutdown(void) {
@@ -269,10 +326,14 @@ static VgxmFilter to_vgxm_filter(VgcxTexFilter f) {
 
 static VgxmPipeline *get_or_create_pipeline(const VgcxPipelineKey *key,
                                             const VgcxShaderProgram *prog_override) {
-    for (uint32_t i = 0; i < g_vgcx.pipe_count; ++i) {
-        if (memcmp(&g_vgcx.pipe_cache[i].key, key, sizeof(*key)) == 0) {
-            return g_vgcx.pipe_cache[i].pipe;
+    uint32_t hslot = hash_pipe_key(key) & 1023u;
+    for (;;) {
+        int16_t idx = g_vgcx.pipe_hash_tab[hslot];
+        if (idx < 0) break;
+        if (memcmp(&g_vgcx.pipe_cache[idx].key, key, sizeof(*key)) == 0) {
+            return g_vgcx.pipe_cache[idx].pipe;
         }
+        hslot = (hslot + 1u) & 1023u;
     }
 
     const VgcxShaderProgram *prog = prog_override ? prog_override
@@ -289,7 +350,10 @@ static VgxmPipeline *get_or_create_pipeline(const VgcxPipelineKey *key,
     pd.attribs[4] = (VgxmVertexAttrib){ "a_uv01", 0u, (uint16_t)offsetof(VgcxGpuVertex, uv01), SCE_GXM_ATTRIBUTE_FORMAT_F32, 4u };
     pd.attribs[5] = (VgxmVertexAttrib){ "a_uv23", 0u, (uint16_t)offsetof(VgcxGpuVertex, uv23), SCE_GXM_ATTRIBUTE_FORMAT_F32, 4u };
     pd.attrib_count = 6u;
-    pd.streams[0]   = (VgxmVertexStream){ (uint16_t)sizeof(VgcxGpuVertex), SCE_GXM_INDEX_SOURCE_INDEX_16BIT };
+    pd.streams[0]   = (VgxmVertexStream){
+        (uint16_t)sizeof(VgcxGpuVertex),
+        key->idx_u32 ? SCE_GXM_INDEX_SOURCE_INDEX_32BIT : SCE_GXM_INDEX_SOURCE_INDEX_16BIT
+    };
     pd.stream_count = 1u;
 
     pd.color_mask          = key->color_mask;
@@ -335,10 +399,24 @@ static VgxmPipeline *get_or_create_pipeline(const VgcxPipelineKey *key,
     if (!pipe) return NULL;
 
     if (g_vgcx.pipe_count < g_vgcx.pipe_cap) {
-        g_vgcx.pipe_cache[g_vgcx.pipe_count].key  = *key;
-        g_vgcx.pipe_cache[g_vgcx.pipe_count].pipe = pipe;
+        uint32_t new_idx = g_vgcx.pipe_count;
+        g_vgcx.pipe_cache[new_idx].key  = *key;
+        g_vgcx.pipe_cache[new_idx].pipe = pipe;
         g_vgcx.pipe_count++;
         g_vgcx.stats.pipeline_cache_size = g_vgcx.pipe_count;
+        g_vgcx.pipe_hash_tab[hslot] = (int16_t)new_idx;
+    } else if (g_vgcx.pipe_cap > 0u) {
+        /* Evict round-robin instead of leaking patched USSE programs when cache is full */
+        uint32_t slot = g_vgcx.pipe_evict_cursor % g_vgcx.pipe_cap;
+        g_vgcx.pipe_evict_cursor = (slot + 1u) % g_vgcx.pipe_cap;
+        if (g_vgcx.pipe_cache[slot].pipe) {
+            if (g_vgcx.cached_pipe == g_vgcx.pipe_cache[slot].pipe)     g_vgcx.cached_pipe = NULL;
+            if (g_vgcx.last_bound_pipe == g_vgcx.pipe_cache[slot].pipe) g_vgcx.last_bound_pipe = NULL;
+            vgxm_pipeline_destroy(g_vgcx.pipe_cache[slot].pipe);
+        }
+        g_vgcx.pipe_cache[slot].key  = *key;
+        g_vgcx.pipe_cache[slot].pipe = pipe;
+        pipe_hash_rebuild();
     }
     return pipe;
 }
@@ -443,6 +521,42 @@ const VgxmTexture *vgcx_resolve_bound_texture(uint32_t map_idx) {
                 gpu_tex = vgxm_texture_create(&td);
             }
             free(dxt_buf);
+        }
+    }
+
+    /* Fast path 2: Native SGX543 hardware paletted textures (C4 -> P4 8x savings, C8 -> P8 4x savings) */
+    if (!gpu_tex && (obj->format == VGCX_TF_C4 || obj->format == VGCX_TF_C8) &&
+        tlut && tlut->valid && tlut->num_entries > 0u) {
+        const bool is_c4 = (obj->format == VGCX_TF_C4);
+        const uint32_t pal_size = is_c4 ? 16u : 256u;
+        uint32_t pal[256];
+        for (uint32_t i = 0; i < pal_size; ++i) {
+            uint32_t src_idx = (i < tlut->num_entries) ? i : (i % tlut->num_entries);
+            pal[i] = tlut->rgba[src_idx];
+        }
+        size_t idx_bytes = is_c4
+            ? (((size_t)obj->width + 1u) / 2u) * (size_t)obj->height
+            : (size_t)obj->width * (size_t)obj->height;
+        uint8_t *idx_buf = (uint8_t *)malloc(idx_bytes);
+        if (idx_buf) {
+            VgcxResult ur = is_c4
+                ? vgcx_tex_untile_c4_p4(obj->data, obj->width, obj->height, idx_buf)
+                : vgcx_tex_untile_c8_p8(obj->data, obj->width, obj->height, idx_buf);
+            if (ur == VGCX_OK) {
+                td.format        = is_c4 ? VGXM_TEX_P4_RGBA : VGXM_TEX_P8_RGBA;
+                td.swizzled      = true;
+                td.palette_rgba  = pal;
+                td.initial_data  = idx_buf;
+                td.initial_bytes = idx_bytes;
+                gpu_tex = vgxm_texture_create(&td);
+                if (!gpu_tex) {
+                    td.domain = VGXM_MEM_LPDDR;
+                    gpu_tex = vgxm_texture_create(&td);
+                    td.domain = VGXM_MEM_CDRAM;
+                }
+                td.palette_rgba = NULL;
+            }
+            free(idx_buf);
         }
     }
 
@@ -588,183 +702,297 @@ static float fog_mode_code(VgcxFogType ft, float *out_is_ortho) {
     }
 }
 
-static void upload_uniforms(const VgcxShaderProgram *prog, uint8_t tier_idx, bool cpu_transformed) {
-    uint32_t max_lights = (tier_idx == 0u || tier_idx == 3u) ? 2u : (tier_idx == 1u ? 4u : 8u);
-    uint32_t max_tgens  = (tier_idx == 0u || tier_idx == 3u) ? 2u : 4u;
-    uint32_t max_stages = (tier_idx == 0u) ? 2u : (tier_idx == 1u ? 4u : 8u);
-    uint32_t max_chans  = (tier_idx == 0u || tier_idx == 3u) ? 1u : 2u;
+static inline void write_u_f32(void *buf, VgxmUniform u, const float *vals, uint32_t count) {
+    uint32_t n = (u.float_count > 0u && count > u.float_count) ? u.float_count : count;
+    if (u.is_f32) {
+        memcpy((float *)buf + u.resource_index, vals, (size_t)n * sizeof(float));
+    } else {
+        vgxm_uniform_write_fast(buf, u, vals, n);
+    }
+}
+
+static void upload_uniforms(const VgcxShaderProgram *prog, uint8_t tier_idx,
+                            bool cpu_transformed, uint8_t active_mtx) {
+    bool is_spec = (tier_idx == 4u);
+    uint8_t cap_tier = is_spec ? 2u : tier_idx;
+    uint32_t max_lights = (cap_tier == 0u || cap_tier == 3u) ? 2u : (cap_tier == 1u ? 4u : 8u);
+    uint32_t max_tgens  = (cap_tier == 0u || cap_tier == 3u) ? 2u : 4u;
+    uint32_t max_stages = (cap_tier == 0u) ? 2u : (cap_tier == 1u ? 4u : 8u);
+    uint32_t max_chans  = (cap_tier == 0u || cap_tier == 3u) ? 1u : 2u;
+
+    static const float kId34[12] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f
+    };
 
     /* ---- Vertex Uniforms ---- */
     void *vbuf = vgxm_reserve_vertex_uniforms();
     if (vbuf) {
-        vgxm_uniform_write_fast(vbuf, prog->u_proj, &g_vgcx.proj_gxm[0][0], 16u);
-
-        static const float kId34[12] = {
-            1.0f, 0.0f, 0.0f, 0.0f,
-            0.0f, 1.0f, 0.0f, 0.0f,
-            0.0f, 0.0f, 1.0f, 0.0f
-        };
-        const float *mv_ptr  = cpu_transformed ? kId34 : &g_vgcx.pos_mtx[g_vgcx.cur_mtx][0][0];
-        const float *nrm_ptr = cpu_transformed ? kId34 : &g_vgcx.nrm_mtx[g_vgcx.cur_mtx][0][0];
-        vgxm_uniform_write_fast(vbuf, prog->u_mv,      mv_ptr,  12u);
-        vgxm_uniform_write_fast(vbuf, prog->u_nrm_mtx, nrm_ptr, 12u);
-
-        float chan_ctrl[16];
-        float chan_mat[8];
-        float chan_amb[8];
-        for (uint32_t c = 0; c < max_chans; ++c) {
-            const VgcxChanCtrl *cc = &g_vgcx.color_ctrl[c];
-            const VgcxChanCtrl *ac = &g_vgcx.alpha_ctrl[c];
-            chan_ctrl[c * 8u + 0u] = cc->enable ? 1.0f : 0.0f;
-            chan_ctrl[c * 8u + 1u] = (cc->mat_src == VGCX_SRC_VTX) ? 1.0f : 0.0f;
-            chan_ctrl[c * 8u + 2u] = (cc->amb_src == VGCX_SRC_VTX) ? 1.0f : 0.0f;
-            chan_ctrl[c * 8u + 3u] = (float)cc->diff_fn;
-            chan_ctrl[c * 8u + 4u] = ac->enable ? 1.0f : 0.0f;
-            chan_ctrl[c * 8u + 5u] = (ac->mat_src == VGCX_SRC_VTX) ? 1.0f : 0.0f;
-            chan_ctrl[c * 8u + 6u] = (ac->amb_src == VGCX_SRC_VTX) ? 1.0f : 0.0f;
-            chan_ctrl[c * 8u + 7u] = (float)ac->diff_fn;
-
-            chan_mat[c * 4u + 0u] = (float)g_vgcx.chan_mat[c].r * (1.0f / 255.0f);
-            chan_mat[c * 4u + 1u] = (float)g_vgcx.chan_mat[c].g * (1.0f / 255.0f);
-            chan_mat[c * 4u + 2u] = (float)g_vgcx.chan_mat[c].b * (1.0f / 255.0f);
-            chan_mat[c * 4u + 3u] = (float)g_vgcx.chan_mat[c].a * (1.0f / 255.0f);
-
-            chan_amb[c * 4u + 0u] = (float)g_vgcx.chan_amb[c].r * (1.0f / 255.0f);
-            chan_amb[c * 4u + 1u] = (float)g_vgcx.chan_amb[c].g * (1.0f / 255.0f);
-            chan_amb[c * 4u + 2u] = (float)g_vgcx.chan_amb[c].b * (1.0f / 255.0f);
-            chan_amb[c * 4u + 3u] = (float)g_vgcx.chan_amb[c].a * (1.0f / 255.0f);
+        if (prog->u_proj.param) {
+            write_u_f32(vbuf, prog->u_proj, &g_vgcx.proj_gxm[0][0], 16u);
         }
-        vgxm_uniform_write_fast(vbuf, prog->u_chan_ctrl, chan_ctrl, max_chans * 8u);
-        vgxm_uniform_write_fast(vbuf, prog->u_chan_mat,  chan_mat,  max_chans * 4u);
-        vgxm_uniform_write_fast(vbuf, prog->u_chan_amb,  chan_amb,  max_chans * 4u);
 
-        float lpos[32], ldir[32], lcol[32], lattn[32];
-        for (uint32_t i = 0; i < max_lights; ++i) {
-            const VgcxLightObj *L = &g_vgcx.lights[i];
-            uint32_t bit = 1u << i;
-            float en0 = (g_vgcx.color_ctrl[0].enable && (g_vgcx.color_ctrl[0].light_mask & bit)) ? 1.0f : 0.0f;
-            float en1 = (g_vgcx.color_ctrl[1].enable && (g_vgcx.color_ctrl[1].light_mask & bit)) ? 1.0f : 0.0f;
-            lpos[i * 4u + 0u] = L->px; lpos[i * 4u + 1u] = L->py; lpos[i * 4u + 2u] = L->pz; lpos[i * 4u + 3u] = en0;
-            ldir[i * 4u + 0u] = L->dx; ldir[i * 4u + 1u] = L->dy; ldir[i * 4u + 2u] = L->dz; ldir[i * 4u + 3u] = en1;
-            lcol[i * 4u + 0u] = (float)L->color.r * (1.0f / 255.0f);
-            lcol[i * 4u + 1u] = (float)L->color.g * (1.0f / 255.0f);
-            lcol[i * 4u + 2u] = (float)L->color.b * (1.0f / 255.0f);
-            float amode = 0.0f;
-            if (L->specular || g_vgcx.color_ctrl[0].attn_fn == VGCX_AF_SPEC) amode = 2.0f;
-            else if (g_vgcx.color_ctrl[0].attn_fn == VGCX_AF_SPOT)           amode = 1.0f;
-            lcol[i * 4u + 3u] = amode;
-            lattn[i * 4u + 0u] = L->a0; lattn[i * 4u + 1u] = L->a1;
-            lattn[i * 4u + 2u] = L->k0; lattn[i * 4u + 3u] = L->k1;
+        uint8_t ms = (active_mtx < VGCX_MAX_POS_MTX) ? active_mtx : g_vgcx.cur_mtx;
+        if (prog->u_mv.param) {
+            const float *mv_ptr = cpu_transformed ? kId34 : &g_vgcx.pos_mtx[ms][0][0];
+            write_u_f32(vbuf, prog->u_mv, mv_ptr, 12u);
         }
-        vgxm_uniform_write_fast(vbuf, prog->u_light_pos,  lpos,  max_lights * 4u);
-        vgxm_uniform_write_fast(vbuf, prog->u_light_dir,  ldir,  max_lights * 4u);
-        vgxm_uniform_write_fast(vbuf, prog->u_light_col,  lcol,  max_lights * 4u);
-        vgxm_uniform_write_fast(vbuf, prog->u_light_attn, lattn, max_lights * 4u);
+        if (prog->u_nrm_mtx.param) {
+            const float *nrm_ptr = cpu_transformed ? kId34 : &g_vgcx.nrm_mtx[ms][0][0];
+            write_u_f32(vbuf, prog->u_nrm_mtx, nrm_ptr, 12u);
+        }
 
-        float tgcfg[16];
-        float tmtx[48];
-        for (uint32_t t = 0; t < max_tgens; ++t) {
-            const VgcxTexGenState *tg = &g_vgcx.texgen[t];
-            float src_kind = 0.0f;
-            if (tg->src == VGCX_TG_POS)      src_kind = 4.0f;
-            else if (tg->src == VGCX_TG_NRM) src_kind = 5.0f;
-            else if (tg->src >= VGCX_TG_TEX0 && tg->src <= VGCX_TG_TEX3) src_kind = (float)(tg->src - VGCX_TG_TEX0);
-            tgcfg[t * 4u + 0u] = src_kind;
-            tgcfg[t * 4u + 1u] = (tg->func == VGCX_TG_MTX3x4) ? 1.0f : 0.0f;
-            tgcfg[t * 4u + 2u] = tg->normalize ? 1.0f : 0.0f;
-            tgcfg[t * 4u + 3u] = tg->manual_scale ? (1.0f / (float)tg->s_scale) : 1.0f;
-
-            const float *m = kId34;
-            if (tg->mtx >= VGCX_TEXMTX0 && tg->mtx < VGCX_IDENTITY) {
-                uint32_t slot = (tg->mtx - VGCX_TEXMTX0) / 3u;
-                if (slot < VGCX_MAX_TEX_MTX) m = &g_vgcx.tex_mtx[slot][0][0];
+        if (prog->u_chan_ctrl.param) {
+            float chan_ctrl[16];
+            for (uint32_t c = 0; c < max_chans; ++c) {
+                const VgcxChanCtrl *cc = &g_vgcx.color_ctrl[c];
+                const VgcxChanCtrl *ac = &g_vgcx.alpha_ctrl[c];
+                chan_ctrl[c * 8u + 0u] = cc->enable ? 1.0f : 0.0f;
+                chan_ctrl[c * 8u + 1u] = (cc->mat_src == VGCX_SRC_VTX) ? 1.0f : 0.0f;
+                chan_ctrl[c * 8u + 2u] = (cc->amb_src == VGCX_SRC_VTX) ? 1.0f : 0.0f;
+                chan_ctrl[c * 8u + 3u] = (float)cc->diff_fn;
+                chan_ctrl[c * 8u + 4u] = ac->enable ? 1.0f : 0.0f;
+                chan_ctrl[c * 8u + 5u] = (ac->mat_src == VGCX_SRC_VTX) ? 1.0f : 0.0f;
+                chan_ctrl[c * 8u + 6u] = (ac->amb_src == VGCX_SRC_VTX) ? 1.0f : 0.0f;
+                chan_ctrl[c * 8u + 7u] = (float)ac->diff_fn;
             }
-            memcpy(&tmtx[t * 12u], m, 12u * sizeof(float));
+            write_u_f32(vbuf, prog->u_chan_ctrl, chan_ctrl, max_chans * 8u);
         }
-        vgxm_uniform_write_fast(vbuf, prog->u_texgen_cfg, tgcfg, max_tgens * 4u);
-        vgxm_uniform_write_fast(vbuf, prog->u_texmtx,     tmtx,  max_tgens * 12u);
+        if (prog->u_chan_mat.param) {
+            write_u_f32(vbuf, prog->u_chan_mat, &g_vgcx.chan_mat_f[0][0], max_chans * 4u);
+        }
+        if (prog->u_chan_amb.param) {
+            write_u_f32(vbuf, prog->u_chan_amb, &g_vgcx.chan_amb_f[0][0], max_chans * 4u);
+        }
 
-        float is_ortho = 0.0f;
-        float fmode = fog_mode_code(g_vgcx.fog_type, &is_ortho);
-        float range = g_vgcx.fog_end - g_vgcx.fog_start;
-        float inv_r = (fabsf(range) > 1e-6f) ? (1.0f / range) : 0.0f;
-        float fparams[4] = { fmode, g_vgcx.fog_start, inv_r, is_ortho };
-        vgxm_uniform_write_fast(vbuf, prog->u_fog_params, fparams, 4u);
+        if (prog->u_light_pos.param || prog->u_light_dir.param || prog->u_light_col.param ||
+            prog->u_light_attn.param || prog->u_light_attn2.param) {
+            uint32_t light_cnt = max_lights;
+            if (is_spec) {
+                uint32_t active_mask = (g_vgcx.color_ctrl[0].enable ? g_vgcx.color_ctrl[0].light_mask : 0u) |
+                                       (g_vgcx.color_ctrl[1].enable ? g_vgcx.color_ctrl[1].light_mask : 0u) |
+                                       (g_vgcx.alpha_ctrl[0].enable ? g_vgcx.alpha_ctrl[0].light_mask : 0u) |
+                                       (g_vgcx.alpha_ctrl[1].enable ? g_vgcx.alpha_ctrl[1].light_mask : 0u);
+                uint32_t hi = 0u;
+                for (uint32_t i = 0; i < max_lights; ++i) {
+                    if (active_mask & (1u << i)) hi = i + 1u;
+                }
+                light_cnt = hi ? hi : 1u;
+            }
+            if (prog->u_light_pos.param) {
+                float lpos[32];
+                for (uint32_t i = 0; i < light_cnt; ++i) {
+                    const VgcxLightObj *L = &g_vgcx.lights[i];
+                    uint32_t bit = 1u << i;
+                    float en0 = (g_vgcx.color_ctrl[0].enable && (g_vgcx.color_ctrl[0].light_mask & bit)) ? 1.0f : 0.0f;
+                    lpos[i * 4u + 0u] = L->px; lpos[i * 4u + 1u] = L->py; lpos[i * 4u + 2u] = L->pz; lpos[i * 4u + 3u] = en0;
+                }
+                write_u_f32(vbuf, prog->u_light_pos, lpos, light_cnt * 4u);
+            }
+            if (prog->u_light_dir.param) {
+                float ldir[32];
+                for (uint32_t i = 0; i < light_cnt; ++i) {
+                    const VgcxLightObj *L = &g_vgcx.lights[i];
+                    uint32_t bit = 1u << i;
+                    float en1 = (g_vgcx.color_ctrl[1].enable && (g_vgcx.color_ctrl[1].light_mask & bit)) ? 1.0f : 0.0f;
+                    ldir[i * 4u + 0u] = L->dx; ldir[i * 4u + 1u] = L->dy; ldir[i * 4u + 2u] = L->dz; ldir[i * 4u + 3u] = en1;
+                }
+                write_u_f32(vbuf, prog->u_light_dir, ldir, light_cnt * 4u);
+            }
+            if (prog->u_light_col.param) {
+                if (is_spec) {
+                    write_u_f32(vbuf, prog->u_light_col, &g_vgcx.light_col_f[0][0], light_cnt * 4u);
+                } else {
+                    float lcol[32];
+                    for (uint32_t i = 0; i < light_cnt; ++i) {
+                        const VgcxLightObj *L = &g_vgcx.lights[i];
+                        lcol[i * 4u + 0u] = g_vgcx.light_col_f[i][0];
+                        lcol[i * 4u + 1u] = g_vgcx.light_col_f[i][1];
+                        lcol[i * 4u + 2u] = g_vgcx.light_col_f[i][2];
+                        float amode = 0.0f;
+                        if (L->specular || g_vgcx.color_ctrl[0].attn_fn == VGCX_AF_SPEC) amode = 2.0f;
+                        else if (g_vgcx.color_ctrl[0].attn_fn == VGCX_AF_SPOT)           amode = 1.0f;
+                        lcol[i * 4u + 3u] = amode;
+                    }
+                    write_u_f32(vbuf, prog->u_light_col, lcol, light_cnt * 4u);
+                }
+            }
+            if (prog->u_light_attn.param) {
+                float lattn[32];
+                for (uint32_t i = 0; i < light_cnt; ++i) {
+                    const VgcxLightObj *L = &g_vgcx.lights[i];
+                    lattn[i * 4u + 0u] = L->a0; lattn[i * 4u + 1u] = L->a1;
+                    lattn[i * 4u + 2u] = L->k0; lattn[i * 4u + 3u] = L->k1;
+                }
+                write_u_f32(vbuf, prog->u_light_attn, lattn, light_cnt * 4u);
+            }
+            if (prog->u_light_attn2.param) {
+                float lattn2[32];
+                for (uint32_t i = 0; i < light_cnt; ++i) {
+                    const VgcxLightObj *L = &g_vgcx.lights[i];
+                    lattn2[i * 4u + 0u] = L->a2; lattn2[i * 4u + 1u] = L->k2;
+                    lattn2[i * 4u + 2u] = 0.0f;  lattn2[i * 4u + 3u] = 0.0f;
+                }
+                write_u_f32(vbuf, prog->u_light_attn2, lattn2, light_cnt * 4u);
+            }
+        }
+
+        uint32_t active_tgens = max_tgens;
+        if (is_spec && g_vgcx.num_tex_gens > 0u && g_vgcx.num_tex_gens < active_tgens) {
+            active_tgens = g_vgcx.num_tex_gens;
+        }
+        if (prog->u_texgen_cfg.param) {
+            float tgcfg[16];
+            for (uint32_t t = 0; t < active_tgens; ++t) {
+                const VgcxTexGenState *tg = &g_vgcx.texgen[t];
+                float src_kind = 0.0f;
+                if (tg->src == VGCX_TG_POS)      src_kind = 4.0f;
+                else if (tg->src == VGCX_TG_NRM) src_kind = 5.0f;
+                else if (tg->src >= VGCX_TG_TEX0 && tg->src <= VGCX_TG_TEX3) src_kind = (float)(tg->src - VGCX_TG_TEX0);
+                tgcfg[t * 4u + 0u] = src_kind;
+                tgcfg[t * 4u + 1u] = (tg->func == VGCX_TG_MTX3x4) ? 1.0f : 0.0f;
+                if (is_spec) {
+                    tgcfg[t * 4u + 2u] = g_vgcx.texgen_inv_s[t];
+                    tgcfg[t * 4u + 3u] = g_vgcx.texgen_inv_t[t];
+                } else {
+                    tgcfg[t * 4u + 2u] = tg->normalize ? 1.0f : 0.0f;
+                    tgcfg[t * 4u + 3u] = g_vgcx.texgen_inv_s[t];
+                }
+            }
+            write_u_f32(vbuf, prog->u_texgen_cfg, tgcfg, active_tgens * 4u);
+        }
+        if (prog->u_texmtx.param) {
+            float tmtx[48];
+            for (uint32_t t = 0; t < active_tgens; ++t) {
+                const VgcxTexGenState *tg = &g_vgcx.texgen[t];
+                const float *m = kId34;
+                if (tg->mtx < VGCX_TEXMTX0) {
+                    uint32_t slot = tg->mtx / 3u;
+                    if (slot < VGCX_MAX_POS_MTX) m = &g_vgcx.pos_mtx[slot][0][0];
+                } else if (tg->mtx < VGCX_IDENTITY) {
+                    uint32_t slot = (tg->mtx - VGCX_TEXMTX0) / 3u;
+                    if (slot < VGCX_MAX_TEX_MTX) m = &g_vgcx.tex_mtx[slot][0][0];
+                }
+                memcpy(&tmtx[t * 12u], m, 12u * sizeof(float));
+            }
+            write_u_f32(vbuf, prog->u_texmtx, tmtx, active_tgens * 12u);
+        }
+        if (prog->u_postmtx.param) {
+            float pmtx[48];
+            for (uint32_t t = 0; t < active_tgens; ++t) {
+                const VgcxTexGenState *tg = &g_vgcx.texgen[t];
+                const float *pm = kId34;
+                if (tg->postmtx >= VGCX_PTTEXMTX0 && tg->postmtx < VGCX_PTIDENTITY) {
+                    uint32_t pslot = (tg->postmtx - VGCX_PTTEXMTX0) / 3u;
+                    if (pslot < VGCX_MAX_POST_TEX_MTX) pm = &g_vgcx.post_tex_mtx[pslot][0][0];
+                }
+                memcpy(&pmtx[t * 12u], pm, 12u * sizeof(float));
+            }
+            write_u_f32(vbuf, prog->u_postmtx, pmtx, active_tgens * 12u);
+        }
+
+        if (prog->u_fog_params.param) {
+            float is_ortho = 0.0f;
+            float fmode = fog_mode_code(g_vgcx.fog_type, &is_ortho);
+            float fparams[4] = { fmode, g_vgcx.fog_start, g_vgcx.fog_inv_range, is_ortho };
+            write_u_f32(vbuf, prog->u_fog_params, fparams, 4u);
+        }
     }
 
     /* ---- Fragment Uniforms ---- */
+    if (!prog->has_frag_uniforms) return;
+
     void *fbuf = vgxm_reserve_fragment_uniforms();
     if (fbuf) {
         if (tier_idx == 3u) {
             /* Z-Texture fragment shader */
-            float fmt_id = (g_vgcx.ztex_fmt == VGCX_TF_Z16) ? 1.0f
-                         : (g_vgcx.ztex_fmt == VGCX_TF_Z24X8) ? 2.0f : 0.0f;
-            float zcfg[4] = {
-                (float)g_vgcx.ztex_op,
-                fmt_id,
-                (float)g_vgcx.ztex_bias / 16777215.0f,
-                g_vgcx.dst_alpha_enable ? ((float)g_vgcx.dst_alpha_val / 255.0f) : -1.0f
-            };
-            vgxm_uniform_write_fast(fbuf, prog->u_ztex_cfg, zcfg, 4u);
-            vgxm_uniform_write_fast(fbuf, prog->u_tev_reg_init, g_vgcx.tev_reg[0], 4u);
+            if (prog->u_ztex_cfg.param) {
+                float fmt_id = (g_vgcx.ztex_fmt == VGCX_TF_Z16) ? 1.0f
+                             : (g_vgcx.ztex_fmt == VGCX_TF_Z24X8) ? 2.0f : 0.0f;
+                float zcfg[4] = {
+                    (float)g_vgcx.ztex_op,
+                    fmt_id,
+                    (float)g_vgcx.ztex_bias / 16777215.0f,
+                    g_vgcx.dst_alpha_enable ? ((float)g_vgcx.dst_alpha_val / 255.0f) : -1.0f
+                };
+                vgxm_uniform_write_fast(fbuf, prog->u_ztex_cfg, zcfg, 4u);
+            }
+            if (prog->u_tev_reg_init.param) {
+                vgxm_uniform_write_fast(fbuf, prog->u_tev_reg_init, g_vgcx.tev_reg[0], 4u);
+            }
             return;
         }
 
         uint32_t active_stages = g_vgcx.num_tev_stages;
         if (active_stages > max_stages) active_stages = max_stages;
 
-        float meta[4] = {
-            (float)active_stages,
-            (g_vgcx.fog_type != VGCX_FOG_NONE) ? 1.0f : 0.0f,
-            g_vgcx.dst_alpha_enable ? 1.0f : 0.0f,
-            (float)g_vgcx.dst_alpha_val * (1.0f / 255.0f)
-        };
-        vgxm_uniform_write_fast(fbuf, prog->u_tev_meta, meta, 4u);
-
-        float order[32], cin[32], cop[32], ain[32], aop[32], kcol[32];
-        for (uint32_t s = 0; s < max_stages; ++s) {
-            const VgcxTevStageState *ts = &g_vgcx.tev[s];
-            float tmap = (ts->map < VGCX_MAX_TEX_MAPS && ts->coord < VGCX_MAX_TEX_COORDS) ? (float)(ts->map & 3u) : -1.0f;
-            float uvi  = (ts->coord < 4u) ? (float)ts->coord : 0.0f;
-            float rch  = (ts->chan == VGCX_COLOR1A1 || ts->chan == VGCX_COLOR1 || ts->chan == VGCX_ALPHA1) ? 1.0f
-                       : (ts->chan == VGCX_COLOR_ZERO || ts->chan == VGCX_COLOR_NULL) ? 2.0f : 0.0f;
-            order[s * 4u + 0u] = tmap;
-            order[s * 4u + 1u] = uvi;
-            order[s * 4u + 2u] = rch;
-            order[s * 4u + 3u] = (float)((ts->ras_swap & 3u) * 4u + (ts->tex_swap & 3u));
-
-            cin[s * 4u + 0u] = (float)ts->c_in[0];
-            cin[s * 4u + 1u] = (float)ts->c_in[1];
-            cin[s * 4u + 2u] = (float)ts->c_in[2];
-            cin[s * 4u + 3u] = (float)ts->c_in[3];
-
-            cop[s * 4u + 0u] = tev_op_float(ts->c_op);
-            cop[s * 4u + 1u] = tev_bias_float(ts->c_bias);
-            cop[s * 4u + 2u] = tev_scale_float(ts->c_scale);
-            cop[s * 4u + 3u] = (float)ts->c_reg + (ts->c_clamp ? 0.0f : 4.0f);
-
-            ain[s * 4u + 0u] = (float)ts->a_in[0];
-            ain[s * 4u + 1u] = (float)ts->a_in[1];
-            ain[s * 4u + 2u] = (float)ts->a_in[2];
-            ain[s * 4u + 3u] = (float)ts->a_in[3];
-
-            aop[s * 4u + 0u] = tev_op_float(ts->a_op);
-            aop[s * 4u + 1u] = tev_bias_float(ts->a_bias);
-            aop[s * 4u + 2u] = tev_scale_float(ts->a_scale);
-            aop[s * 4u + 3u] = (float)ts->a_reg + (ts->a_clamp ? 0.0f : 4.0f);
-
-            resolve_kcolor(ts->kcolor_sel, ts->kalpha_sel, &kcol[s * 4u]);
+        if (prog->u_tev_meta.param) {
+            float meta[4] = {
+                (float)active_stages,
+                (g_vgcx.fog_type != VGCX_FOG_NONE) ? 1.0f : 0.0f,
+                g_vgcx.dst_alpha_enable ? 1.0f : 0.0f,
+                (float)g_vgcx.dst_alpha_val * (1.0f / 255.0f)
+            };
+            vgxm_uniform_write_fast(fbuf, prog->u_tev_meta, meta, 4u);
         }
 
-        vgxm_uniform_write_fast(fbuf, prog->u_tev_order,    order, max_stages * 4u);
-        vgxm_uniform_write_fast(fbuf, prog->u_tev_cin,      cin,   max_stages * 4u);
-        vgxm_uniform_write_fast(fbuf, prog->u_tev_cop,      cop,   max_stages * 4u);
-        vgxm_uniform_write_fast(fbuf, prog->u_tev_ain,      ain,   max_stages * 4u);
-        vgxm_uniform_write_fast(fbuf, prog->u_tev_aop,      aop,   max_stages * 4u);
-        vgxm_uniform_write_fast(fbuf, prog->u_tev_kcolor,   kcol,  max_stages * 4u);
-        vgxm_uniform_write_fast(fbuf, prog->u_tev_reg_init, &g_vgcx.tev_reg[0][0], 16u);
+        if (prog->u_tev_order.param || prog->u_tev_cin.param || prog->u_tev_cop.param ||
+            prog->u_tev_ain.param || prog->u_tev_aop.param) {
+            float order[32], cin[32], cop[32], ain[32], aop[32];
+            for (uint32_t s = 0; s < max_stages; ++s) {
+                const VgcxTevStageState *ts = &g_vgcx.tev[s];
+                float tmap = (ts->map < VGCX_MAX_TEX_MAPS && ts->coord < VGCX_MAX_TEX_COORDS) ? (float)(ts->map & 3u) : -1.0f;
+                float uvi  = (ts->coord < 4u) ? (float)ts->coord : 0.0f;
+                float rch  = (ts->chan == VGCX_COLOR1A1 || ts->chan == VGCX_COLOR1 || ts->chan == VGCX_ALPHA1) ? 1.0f
+                           : (ts->chan == VGCX_COLOR_ZERO || ts->chan == VGCX_COLOR_NULL) ? 2.0f : 0.0f;
+                order[s * 4u + 0u] = tmap;
+                order[s * 4u + 1u] = uvi;
+                order[s * 4u + 2u] = rch;
+                order[s * 4u + 3u] = (float)((ts->ras_swap & 3u) * 4u + (ts->tex_swap & 3u));
 
-        if (tier_idx == 2u) {
+                cin[s * 4u + 0u] = (float)ts->c_in[0];
+                cin[s * 4u + 1u] = (float)ts->c_in[1];
+                cin[s * 4u + 2u] = (float)ts->c_in[2];
+                cin[s * 4u + 3u] = (float)ts->c_in[3];
+
+                cop[s * 4u + 0u] = tev_op_float(ts->c_op);
+                cop[s * 4u + 1u] = tev_bias_float(ts->c_bias);
+                cop[s * 4u + 2u] = tev_scale_float(ts->c_scale);
+                cop[s * 4u + 3u] = (float)ts->c_reg + (ts->c_clamp ? 0.0f : 4.0f);
+
+                ain[s * 4u + 0u] = (float)ts->a_in[0];
+                ain[s * 4u + 1u] = (float)ts->a_in[1];
+                ain[s * 4u + 2u] = (float)ts->a_in[2];
+                ain[s * 4u + 3u] = (float)ts->a_in[3];
+
+                aop[s * 4u + 0u] = tev_op_float(ts->a_op);
+                aop[s * 4u + 1u] = tev_bias_float(ts->a_bias);
+                aop[s * 4u + 2u] = tev_scale_float(ts->a_scale);
+                aop[s * 4u + 3u] = (float)ts->a_reg + (ts->a_clamp ? 0.0f : 4.0f);
+            }
+            vgxm_uniform_write_fast(fbuf, prog->u_tev_order, order, max_stages * 4u);
+            vgxm_uniform_write_fast(fbuf, prog->u_tev_cin,   cin,   max_stages * 4u);
+            vgxm_uniform_write_fast(fbuf, prog->u_tev_cop,   cop,   max_stages * 4u);
+            vgxm_uniform_write_fast(fbuf, prog->u_tev_ain,   ain,   max_stages * 4u);
+            vgxm_uniform_write_fast(fbuf, prog->u_tev_aop,   aop,   max_stages * 4u);
+        }
+
+        if (prog->u_tev_kcolor.param) {
+            uint32_t kstages = is_spec ? active_stages : max_stages;
+            float kcol[32];
+            for (uint32_t s = 0; s < kstages; ++s) {
+                const VgcxTevStageState *ts = &g_vgcx.tev[s];
+                resolve_kcolor(ts->kcolor_sel, ts->kalpha_sel, &kcol[s * 4u]);
+            }
+            write_u_f32(fbuf, prog->u_tev_kcolor, kcol, kstages * 4u);
+        }
+
+        if (prog->u_tev_reg_init.param) {
+            write_u_f32(fbuf, prog->u_tev_reg_init, &g_vgcx.tev_reg[0][0], 16u);
+        }
+
+        if (tier_idx == 2u && prog->u_tev_swap.param) {
             float sw[16];
             for (uint32_t i = 0; i < 4u; ++i) {
                 sw[i * 4u + 0u] = (float)g_vgcx.swap_table[i][0];
@@ -772,28 +1000,36 @@ static void upload_uniforms(const VgcxShaderProgram *prog, uint8_t tier_idx, boo
                 sw[i * 4u + 2u] = (float)g_vgcx.swap_table[i][2];
                 sw[i * 4u + 3u] = (float)g_vgcx.swap_table[i][3];
             }
-            vgxm_uniform_write_fast(fbuf, prog->u_tev_swap, sw, 16u);
+            write_u_f32(fbuf, prog->u_tev_swap, sw, 16u);
         }
 
-        bool alpha_always_pass =
-            (g_vgcx.alpha_comp0 == VGCX_ALWAYS && g_vgcx.alpha_comp1 == VGCX_ALWAYS &&
-             (g_vgcx.alpha_op == VGCX_AOP_AND || g_vgcx.alpha_op == VGCX_AOP_OR || g_vgcx.alpha_op == VGCX_AOP_XNOR)) ||
-            ((g_vgcx.alpha_comp0 == VGCX_ALWAYS || g_vgcx.alpha_comp1 == VGCX_ALWAYS) && g_vgcx.alpha_op == VGCX_AOP_OR);
+        if (prog->u_alpha_cfg.param) {
+            float acfg[4] = {
+                (float)g_vgcx.alpha_comp0,
+                g_vgcx.alpha_ref_f[0],
+                (float)g_vgcx.alpha_comp1,
+                g_vgcx.alpha_ref_f[1]
+            };
+            write_u_f32(fbuf, prog->u_alpha_cfg, acfg, 4u);
+        }
 
-        float acfg[4] = {
-            (float)g_vgcx.alpha_comp0,
-            (float)g_vgcx.alpha_ref0 * (1.0f / 255.0f),
-            (float)g_vgcx.alpha_comp1,
-            (float)g_vgcx.alpha_ref1 * (1.0f / 255.0f)
-        };
-        float fcol[4] = {
-            (float)g_vgcx.fog_color.r * (1.0f / 255.0f),
-            (float)g_vgcx.fog_color.g * (1.0f / 255.0f),
-            (float)g_vgcx.fog_color.b * (1.0f / 255.0f),
-            alpha_always_pass ? -1.0f : (float)g_vgcx.alpha_op
-        };
-        vgxm_uniform_write_fast(fbuf, prog->u_alpha_cfg, acfg, 4u);
-        vgxm_uniform_write_fast(fbuf, prog->u_fog_color, fcol, 4u);
+        if (prog->u_fog_color.param) {
+            float alpha_op_f = -1.0f;
+            if (!is_spec) {
+                bool alpha_always_pass =
+                    (g_vgcx.alpha_comp0 == VGCX_ALWAYS && g_vgcx.alpha_comp1 == VGCX_ALWAYS &&
+                     (g_vgcx.alpha_op == VGCX_AOP_AND || g_vgcx.alpha_op == VGCX_AOP_OR || g_vgcx.alpha_op == VGCX_AOP_XNOR)) ||
+                    ((g_vgcx.alpha_comp0 == VGCX_ALWAYS || g_vgcx.alpha_comp1 == VGCX_ALWAYS) && g_vgcx.alpha_op == VGCX_AOP_OR);
+                alpha_op_f = alpha_always_pass ? -1.0f : (float)g_vgcx.alpha_op;
+            }
+            float fcol[4] = {
+                g_vgcx.fog_color_f[0],
+                g_vgcx.fog_color_f[1],
+                g_vgcx.fog_color_f[2],
+                alpha_op_f
+            };
+            write_u_f32(fbuf, prog->u_fog_color, fcol, 4u);
+        }
     }
 }
 
@@ -802,14 +1038,15 @@ static void upload_uniforms(const VgcxShaderProgram *prog, uint8_t tier_idx, boo
  * ========================================================================= */
 
 static void pack_gpu_vertices(const VgcxVertex *src, uint32_t count,
-                              VgcxGpuVertex *dst, bool *out_cpu_transformed) {
+                              VgcxGpuVertex *dst, bool *out_cpu_transformed, uint8_t *out_active_mtx) {
     bool multi = false;
     uint8_t first_mtx = count ? src[0].pnmtx : g_vgcx.cur_mtx;
+    if (first_mtx >= VGCX_MAX_POS_MTX) first_mtx = 0u;
     for (uint32_t i = 1; i < count; ++i) {
         if (src[i].pnmtx != first_mtx) { multi = true; break; }
     }
-    if (!multi && first_mtx != g_vgcx.cur_mtx) multi = true;
     *out_cpu_transformed = multi;
+    if (out_active_mtx) *out_active_mtx = first_mtx;
 
     for (uint32_t i = 0; i < count; ++i) {
         const VgcxVertex *v = &src[i];
@@ -854,49 +1091,82 @@ static void maybe_dump_cg_once(uint64_t hash, const char *stem, const char *cg_s
     }
 }
 
+static uint64_t vgcx_cg_fnv1a64(const char *data, size_t len) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    const unsigned char *p = (const unsigned char *)data;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 0x100000001B3ULL;
+    }
+    return h;
+}
+
 static VgcxSpecShaderEntry *resolve_spec_shader(bool is_vert, uint64_t hash,
                                                const VgcxVertKey *vkey, const VgcxFragKey *fkey) {
     VgcxSpecShaderEntry *table = is_vert ? g_vgcx.spec_vcache : g_vgcx.spec_fcache;
+    int16_t *htab = is_vert ? g_vgcx.spec_vhash_tab : g_vgcx.spec_fhash_tab;
     uint32_t *count_ptr = is_vert ? &g_vgcx.spec_vcount : &g_vgcx.spec_fcount;
 
-    for (uint32_t i = 0; i < *count_ptr; ++i) {
-        if (table[i].in_use && table[i].hash == hash) {
-            return table[i].shader ? &table[i] : NULL;
+    uint32_t hslot = (uint32_t)((hash ^ (hash >> 32)) & 511u);
+    for (;;) {
+        int16_t idx = htab[hslot];
+        if (idx < 0) break;
+        if (table[idx].hash == hash) {
+            return table[idx].shader ? &table[idx] : NULL;
         }
+        hslot = (hslot + 1u) & 511u;
     }
 
     char stem[VGCX_SPEC_NAME_LEN];
     if (is_vert) vgcx_shadergen_vert_name(hash, stem);
     else         vgcx_shadergen_frag_name(hash, stem);
 
+    const uint64_t stage_salt = is_vert ? 0x56455254ULL : 0x46524147ULL;
+    const uint64_t salted_key = hash ^ stage_salt;
+
     VgxmShader *sh = NULL;
-    if (g_vgcx.spec_bank) {
+    if (g_vgcx.spec_lookup_cb) {
+        sh = g_vgcx.spec_lookup_cb(is_vert, salted_key, stem, g_vgcx.spec_lookup_user);
+    }
+    if (!sh && g_vgcx.spec_bank) {
         sh = vgxm_bank_get_shader(g_vgcx.spec_bank, stem,
                                   is_vert ? VGXM_STAGE_VERTEX : VGXM_STAGE_FRAGMENT);
     }
 
-    if (!sh && (g_vgcx.runtime_cg_dir[0] || g_vgcx.miss_dump_dir[0])) {
+    if (!sh && (g_vgcx.runtime_cg_dir[0] || g_vgcx.miss_dump_dir[0] ||
+                g_vgcx.spec_miss_cb || g_vgcx.spec_lookup_cb)) {
         char cg_buf[8192];
         size_t len = is_vert ? vgcx_shadergen_emit_vert_cg(vkey, cg_buf, sizeof(cg_buf))
                              : vgcx_shadergen_emit_frag_cg(fkey, cg_buf, sizeof(cg_buf));
         if (len > 0u) {
-            if (g_vgcx.miss_dump_dir[0]) {
-                maybe_dump_cg_once(hash, stem, cg_buf, len);
+            if (g_vgcx.spec_lookup_cb) {
+                const uint64_t cg_hash = vgcx_cg_fnv1a64(cg_buf, len) ^ stage_salt;
+                sh = g_vgcx.spec_lookup_cb(is_vert, cg_hash, NULL, g_vgcx.spec_lookup_user);
             }
-            if (g_vgcx.runtime_cg_dir[0]) {
-                sh = vgxm_shader_from_cg_cached(g_vgcx.runtime_cg_dir, cg_buf, len,
-                                                is_vert ? VGXM_STAGE_VERTEX : VGXM_STAGE_FRAGMENT);
+            if (!sh) {
+                if (g_vgcx.miss_dump_dir[0]) {
+                    maybe_dump_cg_once(hash, stem, cg_buf, len);
+                }
+                if (g_vgcx.spec_miss_cb) {
+                    g_vgcx.spec_miss_cb(is_vert, salted_key, stem, cg_buf, len, g_vgcx.spec_miss_user);
+                }
+                if (g_vgcx.runtime_cg_dir[0]) {
+                    sh = vgxm_shader_from_cg_cached(g_vgcx.runtime_cg_dir, cg_buf, len,
+                                                    is_vert ? VGXM_STAGE_VERTEX : VGXM_STAGE_FRAGMENT);
+                }
             }
         }
     }
 
     if (*count_ptr < VGCX_SPEC_CACHE_CAP) {
-        VgcxSpecShaderEntry *e = &table[(*count_ptr)++];
+        uint32_t new_idx = (*count_ptr)++;
+        VgcxSpecShaderEntry *e = &table[new_idx];
         memset(e, 0, sizeof(*e));
         e->hash        = hash;
         e->shader      = sh;
         e->in_use      = true;
         e->miss_cached = (sh == NULL);
+        htab[hslot]    = (int16_t)new_idx;
         if (sh) {
             if (is_vert) {
                 e->uniforms.vshader = sh;
@@ -904,6 +1174,15 @@ static VgcxSpecShaderEntry *resolve_spec_shader(bool is_vert, uint64_t hash,
             } else {
                 e->uniforms.fshader = sh;
                 resolve_frag_uniforms(&e->uniforms, sh);
+                uint8_t tm = 0u;
+                if (fkey) {
+                    for (uint8_t s = 0; s < fkey->num_stages && s < VGCX_SPEC_MAX_STAGES; ++s) {
+                        if (fkey->stage[s].tex_unit >= 0 && fkey->stage[s].tex_unit < 8) {
+                            tm |= (uint8_t)(1u << fkey->stage[s].tex_unit);
+                        }
+                    }
+                }
+                e->tex_mask = tm;
             }
             g_vgcx.stats.spec_shaders_resident = g_vgcx.spec_vcount + g_vgcx.spec_fcount;
             return e;
@@ -915,7 +1194,8 @@ static VgcxSpecShaderEntry *resolve_spec_shader(bool is_vert, uint64_t hash,
 }
 
 static void issue_gpu_draw(VgcxPrimitive prim, const void *gpu_vbo, uint32_t vert_count,
-                           const void *gpu_ibo, uint32_t index_count, bool cpu_transformed) {
+                           const void *gpu_ibo, uint32_t index_count,
+                           bool cpu_transformed, uint8_t active_mtx, bool idx_u32) {
     if (!g_vgcx.initialized || !g_vgcx.in_frame || !gpu_vbo || !gpu_ibo || index_count == 0u) return;
 
     if (g_vgcx.cull_mode == VGCX_CULL_ALL) {
@@ -923,74 +1203,119 @@ static void issue_gpu_draw(VgcxPrimitive prim, const void *gpu_vbo, uint32_t ver
         return;
     }
 
-    bool has_ztex = (g_vgcx.ztex_op != VGCX_ZT_DISABLE);
-    uint8_t tier_idx = 0u;
-    VgcxShaderProgram spec_prog;
-    const VgcxShaderProgram *active_prog = NULL;
-    uint64_t spec_vhash = 0ull, spec_fhash = 0ull;
+    if (g_vgcx.shader_state_dirty || !g_vgcx.cached_active_prog) {
+        bool has_ztex = (g_vgcx.ztex_op != VGCX_ZT_DISABLE);
+        uint8_t tier_idx = 0u;
+        uint8_t spec_tex_mask = 0x0Fu;
+        const VgcxShaderProgram *active_prog = NULL;
+        uint64_t spec_vhash = 0ull, spec_fhash = 0ull;
 
-    /* Try specialized pre-baked / runtime shader bank first when active */
-    if (!has_ztex && (g_vgcx.spec_bank || g_vgcx.miss_dump_dir[0] || g_vgcx.runtime_cg_dir[0])) {
-        VgcxVertKey vk;
-        VgcxFragKey fk;
-        vgcx_shadergen_capture_keys(&vk, &fk);
-        uint64_t vh = vgcx_shadergen_hash_vert_key(&vk);
-        uint64_t fh = vgcx_shadergen_hash_frag_key(&fk);
-        VgcxSpecShaderEntry *ve = resolve_spec_shader(true,  vh, &vk, &fk);
-        VgcxSpecShaderEntry *fe = resolve_spec_shader(false, fh, &vk, &fk);
-        if (ve && fe) {
-            memset(&spec_prog, 0, sizeof(spec_prog));
-            spec_prog = ve->uniforms;
-            spec_prog.fshader        = fe->uniforms.fshader;
-            spec_prog.u_tev_meta     = fe->uniforms.u_tev_meta;
-            spec_prog.u_tev_reg_init = fe->uniforms.u_tev_reg_init;
-            spec_prog.u_tev_kcolor   = fe->uniforms.u_tev_kcolor;
-            spec_prog.u_alpha_cfg    = fe->uniforms.u_alpha_cfg;
-            spec_prog.u_fog_color    = fe->uniforms.u_fog_color;
-            active_prog = &spec_prog;
-            tier_idx    = 4u;
-            spec_vhash  = vh;
-            spec_fhash  = fh;
-            g_vgcx.stats.spec_shader_hits++;
-        } else {
-            g_vgcx.stats.spec_shader_misses++;
+        /* Try specialized pre-baked / runtime shader bank first when active */
+        if (!has_ztex && (g_vgcx.spec_bank || g_vgcx.spec_lookup_cb ||
+                          g_vgcx.miss_dump_dir[0] || g_vgcx.spec_miss_cb ||
+                          g_vgcx.runtime_cg_dir[0])) {
+            VgcxVertKey vk;
+            VgcxFragKey fk;
+            vgcx_shadergen_capture_keys(&vk, &fk);
+            uint64_t vh = vgcx_shadergen_hash_vert_key(&vk);
+            uint64_t fh = vgcx_shadergen_hash_frag_key(&fk);
+            VgcxSpecShaderEntry *ve = resolve_spec_shader(true,  vh, &vk, &fk);
+            VgcxSpecShaderEntry *fe = resolve_spec_shader(false, fh, &vk, &fk);
+            if (ve && fe) {
+                g_vgcx.cached_spec_prog = ve->uniforms;
+                g_vgcx.cached_spec_prog.fshader           = fe->uniforms.fshader;
+                g_vgcx.cached_spec_prog.u_tev_meta        = fe->uniforms.u_tev_meta;
+                g_vgcx.cached_spec_prog.u_tev_reg_init    = fe->uniforms.u_tev_reg_init;
+                g_vgcx.cached_spec_prog.u_tev_kcolor      = fe->uniforms.u_tev_kcolor;
+                g_vgcx.cached_spec_prog.u_alpha_cfg       = fe->uniforms.u_alpha_cfg;
+                g_vgcx.cached_spec_prog.u_fog_color       = fe->uniforms.u_fog_color;
+                g_vgcx.cached_spec_prog.has_frag_uniforms = fe->uniforms.has_frag_uniforms;
+                active_prog   = &g_vgcx.cached_spec_prog;
+                tier_idx      = 4u;
+                spec_tex_mask = fe->tex_mask;
+                spec_vhash    = vh;
+                spec_fhash    = fh;
+            }
         }
+
+        if (!active_prog) {
+            if (has_ztex) {
+                tier_idx = 3u;
+            } else if (g_vgcx.shader_tier_override != VGCX_SHADER_TIER_AUTO) {
+                tier_idx = (uint8_t)(g_vgcx.shader_tier_override - 1u);
+            } else {
+                bool swaps = has_non_identity_swap_tables(g_vgcx.num_tev_stages);
+                uint8_t eff_chans = 1u;
+                uint8_t eff_tgens = 0u;
+                uint8_t nst = g_vgcx.num_tev_stages ? g_vgcx.num_tev_stages : 1u;
+                if (nst > VGCX_MAX_TEV_STAGES) nst = VGCX_MAX_TEV_STAGES;
+                for (uint8_t s = 0; s < nst; ++s) {
+                    const VgcxTevStageState *ts = &g_vgcx.tev[s];
+                    if (ts->chan == VGCX_COLOR1A1 || ts->chan == VGCX_COLOR1 || ts->chan == VGCX_ALPHA1) {
+                        eff_chans = 2u;
+                    }
+                    if (ts->map < VGCX_MAX_TEX_MAPS && ts->coord < VGCX_MAX_TEX_COORDS) {
+                        uint8_t c1 = (uint8_t)(ts->coord + 1u);
+                        if (c1 > eff_tgens) eff_tgens = c1;
+                        if (ts->map >= 2u && eff_tgens < 3u) eff_tgens = 3u;
+                    }
+                }
+                VgcxShaderTier t = vgcx_select_shader_tier(nst, eff_chans, eff_tgens, swaps, false, cpu_transformed);
+                tier_idx = (uint8_t)(t - 1u);
+            }
+            active_prog = &g_vgcx.progs[tier_idx];
+        }
+
+        g_vgcx.cached_active_prog   = active_prog;
+        g_vgcx.cached_tier          = tier_idx;
+        g_vgcx.cached_spec_tex_mask = spec_tex_mask;
+        g_vgcx.cached_vhash         = spec_vhash;
+        g_vgcx.cached_fhash         = spec_fhash;
+        g_vgcx.shader_state_dirty   = false;
+        g_vgcx.pipe_state_dirty     = true;
     }
 
-    if (!active_prog) {
-        if (has_ztex) {
-            tier_idx = 3u;
-        } else if (g_vgcx.shader_tier_override != VGCX_SHADER_TIER_AUTO) {
-            tier_idx = (uint8_t)(g_vgcx.shader_tier_override - 1u);
-        } else {
-            bool swaps = has_non_identity_swap_tables(g_vgcx.num_tev_stages);
-            VgcxShaderTier t = vgcx_select_shader_tier(g_vgcx.num_tev_stages, g_vgcx.num_chans,
-                                                     g_vgcx.num_tex_gens, swaps, false, cpu_transformed);
-            tier_idx = (uint8_t)(t - 1u);
-        }
-        active_prog = &g_vgcx.progs[tier_idx];
+    const VgcxShaderProgram *active_prog = g_vgcx.cached_active_prog;
+    uint8_t tier_idx = g_vgcx.cached_tier;
+    if (tier_idx == 4u) g_vgcx.stats.spec_shader_hits++;
+    else if (g_vgcx.ztex_op == VGCX_ZT_DISABLE && (g_vgcx.spec_bank || g_vgcx.miss_dump_dir[0] || g_vgcx.runtime_cg_dir[0])) {
+        g_vgcx.stats.spec_shader_misses++;
     }
 
-    uint8_t cmask = VGXM_COLOR_MASK_NONE;
-    if (g_vgcx.color_update) cmask |= VGXM_COLOR_MASK_RGB;
-    if (g_vgcx.alpha_update) cmask |= VGXM_COLOR_MASK_A;
+    uint8_t prim_kind = (prim == VGCX_LINES || prim == VGCX_LINESTRIP) ? 1u : (prim == VGCX_POINTS ? 2u : 0u);
+    uint8_t u32_flag  = idx_u32 ? 1u : 0u;
+    VgxmPipeline *pipe = g_vgcx.cached_pipe;
+    if (g_vgcx.pipe_state_dirty || !pipe ||
+        g_vgcx.cached_prim_kind != prim_kind || g_vgcx.cached_idx_u32 != u32_flag) {
+        uint8_t cmask = VGXM_COLOR_MASK_NONE;
+        if (g_vgcx.color_update) cmask |= VGXM_COLOR_MASK_RGB;
+        if (g_vgcx.alpha_update) cmask |= VGXM_COLOR_MASK_A;
 
-    VgcxPipelineKey pkey;
-    memset(&pkey, 0, sizeof(pkey));
-    pkey.tier       = tier_idx;
-    pkey.blend_mode = (uint8_t)g_vgcx.blend_mode;
-    pkey.blend_src  = (uint8_t)g_vgcx.blend_src;
-    pkey.blend_dst  = (uint8_t)g_vgcx.blend_dst;
-    pkey.logic_op   = (uint8_t)g_vgcx.logic_op;
-    pkey.color_mask = cmask;
-    pkey.prim_kind  = (prim == VGCX_LINES || prim == VGCX_LINESTRIP) ? 1u : (prim == VGCX_POINTS ? 2u : 0u);
-    pkey.vhash      = spec_vhash;
-    pkey.fhash      = spec_fhash;
+        VgcxPipelineKey pkey;
+        memset(&pkey, 0, sizeof(pkey));
+        pkey.tier       = tier_idx;
+        pkey.blend_mode = (uint8_t)g_vgcx.blend_mode;
+        pkey.blend_src  = (uint8_t)g_vgcx.blend_src;
+        pkey.blend_dst  = (uint8_t)g_vgcx.blend_dst;
+        pkey.logic_op   = (uint8_t)g_vgcx.logic_op;
+        pkey.color_mask = cmask;
+        pkey.prim_kind  = prim_kind;
+        pkey.idx_u32    = u32_flag;
+        pkey.vhash      = g_vgcx.cached_vhash;
+        pkey.fhash      = g_vgcx.cached_fhash;
 
-    VgxmPipeline *pipe = get_or_create_pipeline(&pkey, active_prog);
-    if (!pipe) return;
+        pipe = get_or_create_pipeline(&pkey, active_prog);
+        if (!pipe) return;
+        g_vgcx.cached_pipe      = pipe;
+        g_vgcx.cached_prim_kind = prim_kind;
+        g_vgcx.cached_idx_u32   = u32_flag;
+        g_vgcx.pipe_state_dirty = false;
+    }
 
-    vgxm_bind_pipeline(pipe);
+    if (pipe != g_vgcx.last_bound_pipe) {
+        vgxm_bind_pipeline(pipe);
+        g_vgcx.last_bound_pipe = pipe;
+    }
     vgxm_set_cull(to_vgxm_cull(g_vgcx.cull_mode));
     vgxm_set_depth_state(g_vgcx.z_enable, g_vgcx.z_update, to_vgxm_depth_func(g_vgcx.z_func));
 
@@ -998,20 +1323,28 @@ static void issue_gpu_draw(VgcxPrimitive prim, const void *gpu_vbo, uint32_t ver
     if (lw < 1u) lw = 1u;
     vgxm_set_line_width(lw);
 
-    uint32_t num_units = (tier_idx == 3u) ? 1u : (tier_idx == 0u ? 2u : 4u);
-    for (uint32_t u = 0; u < num_units; ++u) {
-        vgxm_bind_texture(u, vgcx_resolve_bound_texture(u));
+    if (tier_idx == 4u) {
+        uint8_t mask = g_vgcx.cached_spec_tex_mask;
+        for (uint32_t u = 0; mask != 0u; ++u, mask >>= 1u) {
+            if (mask & 1u) {
+                vgxm_bind_texture(u, vgcx_resolve_bound_texture(u));
+            }
+        }
+    } else {
+        uint32_t num_units = (tier_idx == 3u) ? 1u : (tier_idx == 0u ? 2u : 4u);
+        for (uint32_t u = 0; u < num_units; ++u) {
+            vgxm_bind_texture(u, vgcx_resolve_bound_texture(u));
+        }
     }
 
-    /* Specialized tier (4) uploads full-capacity uniform arrays; unused ones are no-ops */
-    upload_uniforms(active_prog, (tier_idx == 4u) ? 2u : tier_idx, cpu_transformed);
+    upload_uniforms(active_prog, tier_idx, cpu_transformed, active_mtx);
     vgxm_bind_vertex_stream(0u, gpu_vbo);
 
     VgxmPrimitive gxm_prim = VGXM_PRIM_TRIANGLES;
     if (prim == VGCX_LINES || prim == VGCX_LINESTRIP) gxm_prim = VGXM_PRIM_LINES;
     else if (prim == VGCX_POINTS)                    gxm_prim = VGXM_PRIM_POINTS;
 
-    vgxm_draw_indexed(gxm_prim, VGXM_INDEX_U16, gpu_ibo, index_count);
+    vgxm_draw_indexed(gxm_prim, idx_u32 ? VGXM_INDEX_U32 : VGXM_INDEX_U16, gpu_ibo, index_count);
 
     g_vgcx.stats.draws_total++;
     if (tier_idx == 4u)      g_vgcx.stats.draws_specialized++;
@@ -1020,6 +1353,18 @@ static void issue_gpu_draw(VgcxPrimitive prim, const void *gpu_vbo, uint32_t ver
     else                     g_vgcx.stats.draws_std_tier++;
     g_vgcx.stats.vertices_submitted += vert_count;
     if (gxm_prim == VGXM_PRIM_TRIANGLES) g_vgcx.stats.triangles_submitted += index_count / 3u;
+}
+
+void vgcx_submit_gpu_indexed(VgcxPrimitive prim, const VgcxGpuVertex *gpu_vbo, uint32_t vert_count,
+                             const uint16_t *gpu_ibo, uint32_t index_count,
+                             uint8_t active_mtx, bool cpu_transformed) {
+    issue_gpu_draw(prim, gpu_vbo, vert_count, gpu_ibo, index_count, cpu_transformed, active_mtx, false);
+}
+
+void vgcx_submit_gpu_indexed_u32(VgcxPrimitive prim, const VgcxGpuVertex *gpu_vbo, uint32_t vert_count,
+                                 const uint32_t *gpu_ibo, uint32_t index_count,
+                                 uint8_t active_mtx, bool cpu_transformed) {
+    issue_gpu_draw(prim, gpu_vbo, vert_count, gpu_ibo, index_count, cpu_transformed, active_mtx, true);
 }
 
 void vgcx_submit_primitive(VgcxPrimitive prim, const VgcxVertex *verts, uint32_t vert_count,
@@ -1031,9 +1376,85 @@ void vgcx_submit_primitive(VgcxPrimitive prim, const VgcxVertex *verts, uint32_t
     if (!gpu_v || !gpu_i) return;
 
     bool cpu_xform = false;
-    pack_gpu_vertices(verts, vert_count, gpu_v, &cpu_xform);
+    uint8_t active_mtx = g_vgcx.cur_mtx;
+    pack_gpu_vertices(verts, vert_count, gpu_v, &cpu_xform, &active_mtx);
     memcpy(gpu_i, indices, (size_t)index_count * sizeof(uint16_t));
-    issue_gpu_draw(prim, gpu_v, vert_count, gpu_i, index_count, cpu_xform);
+    issue_gpu_draw(prim, gpu_v, vert_count, gpu_i, index_count, cpu_xform, active_mtx, false);
+}
+
+void vgcx_submit_indexed(VgcxPrimitive prim, const VgcxVertex *verts, uint32_t vert_count,
+                         const uint16_t *indices, uint32_t index_count) {
+    if (!g_vgcx.initialized || !g_vgcx.in_frame || !verts || vert_count == 0u) return;
+    if (indices) {
+        if (index_count == 0u) return;
+        vgcx_submit_primitive(prim, verts, vert_count, indices, index_count);
+        return;
+    }
+
+    uint32_t out_ic = vert_count;
+    if (prim == VGCX_TRIANGLESTRIP) {
+        if (vert_count < 3u) return;
+        out_ic = (vert_count - 2u) * 3u;
+    } else if (prim == VGCX_TRIANGLEFAN) {
+        if (vert_count < 3u) return;
+        out_ic = (vert_count - 2u) * 3u;
+    } else if (prim == VGCX_QUADS) {
+        if (vert_count < 4u) return;
+        out_ic = (vert_count / 4u) * 6u;
+    } else if (prim == VGCX_LINESTRIP) {
+        if (vert_count < 2u) return;
+        out_ic = (vert_count - 1u) * 2u;
+    }
+
+    VgcxGpuVertex *gpu_v = (VgcxGpuVertex *)vgxm_alloc_transient((size_t)vert_count * sizeof(VgcxGpuVertex), 16u);
+    uint16_t     *gpu_i = (uint16_t     *)vgxm_alloc_transient((size_t)out_ic * sizeof(uint16_t), 4u);
+    if (!gpu_v || !gpu_i) return;
+
+    bool cpu_xform = false;
+    uint8_t active_mtx = g_vgcx.cur_mtx;
+    pack_gpu_vertices(verts, vert_count, gpu_v, &cpu_xform, &active_mtx);
+
+    if (prim == VGCX_TRIANGLESTRIP) {
+        uint32_t w = 0u;
+        for (uint32_t i = 0u; i + 2u < vert_count; ++i) {
+            if ((i & 1u) == 0u) {
+                gpu_i[w++] = (uint16_t)i;
+                gpu_i[w++] = (uint16_t)(i + 1u);
+                gpu_i[w++] = (uint16_t)(i + 2u);
+            } else {
+                gpu_i[w++] = (uint16_t)(i + 1u);
+                gpu_i[w++] = (uint16_t)i;
+                gpu_i[w++] = (uint16_t)(i + 2u);
+            }
+        }
+    } else if (prim == VGCX_TRIANGLEFAN) {
+        uint32_t w = 0u;
+        for (uint32_t i = 1u; i + 1u < vert_count; ++i) {
+            gpu_i[w++] = 0u;
+            gpu_i[w++] = (uint16_t)i;
+            gpu_i[w++] = (uint16_t)(i + 1u);
+        }
+    } else if (prim == VGCX_QUADS) {
+        uint32_t w = 0u;
+        for (uint32_t i = 0u; i + 3u < vert_count; i += 4u) {
+            gpu_i[w++] = (uint16_t)i;
+            gpu_i[w++] = (uint16_t)(i + 1u);
+            gpu_i[w++] = (uint16_t)(i + 2u);
+            gpu_i[w++] = (uint16_t)i;
+            gpu_i[w++] = (uint16_t)(i + 2u);
+            gpu_i[w++] = (uint16_t)(i + 3u);
+        }
+    } else if (prim == VGCX_LINESTRIP) {
+        uint32_t w = 0u;
+        for (uint32_t i = 0u; i + 1u < vert_count; ++i) {
+            gpu_i[w++] = (uint16_t)i;
+            gpu_i[w++] = (uint16_t)(i + 1u);
+        }
+    } else {
+        for (uint32_t i = 0u; i < out_ic; ++i) gpu_i[i] = (uint16_t)i;
+    }
+
+    issue_gpu_draw(prim, gpu_v, vert_count, gpu_i, out_ic, cpu_xform, active_mtx, false);
 }
 
 /* Display list memoization callback */
@@ -1056,7 +1477,7 @@ static void dl_exec_cb(VgcxPrimitive prim, const VgcxVertex *verts, uint32_t ver
         uint16_t     *gi = (uint16_t     *)malloc((size_t)index_count * sizeof(uint16_t));
         if (gv && gi) {
             bool multi = false;
-            pack_gpu_vertices(verts, vert_count, gv, &multi);
+            pack_gpu_vertices(verts, vert_count, gv, &multi, NULL);
             memcpy(gi, indices, (size_t)index_count * sizeof(uint16_t));
             if (!multi) {
                 cap->prim      = prim;
@@ -1097,7 +1518,7 @@ void vgcx_call_display_list(const void *list, uint32_t nbytes) {
                 e->last_used_frame = g_vgcx.frame_counter;
                 g_vgcx.stats.dl_cache_hits++;
                 issue_gpu_draw(e->prim, vgxm_buffer_ptr(e->vbo), e->vert_count,
-                               vgxm_buffer_ptr(e->ibo), e->index_count, false);
+                               vgxm_buffer_ptr(e->ibo), e->index_count, false, g_vgcx.cur_mtx, false);
                 return;
             }
             if (!e->in_use) { evict_idx = i; oldest = 0u; }

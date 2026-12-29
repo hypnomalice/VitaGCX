@@ -13,7 +13,13 @@ void vgcx_set_aspect_mode(VgcxAspectMode mode) {
 }
 
 void vgcx_set_shader_tier(VgcxShaderTier tier) {
-    g_vgcx.shader_tier_override = tier;
+    if (g_vgcx.shader_tier_override != tier) {
+        g_vgcx.shader_tier_override = tier;
+#ifndef VITAGCX_HOST_ONLY
+        g_vgcx.shader_state_dirty = true;
+        g_vgcx.pipe_state_dirty   = true;
+#endif
+    }
 }
 
 void vgcx_get_stats(VgcxStats *out_stats) {
@@ -65,6 +71,7 @@ VgcxResult vgcx_shadergen_load_bank_mem(const void *data, size_t bytes) { (void)
 void vgcx_shadergen_unload_bank(void) {}
 void vgcx_shadergen_enable_miss_dump(const char *dump_dir) { (void)dump_dir; }
 void vgcx_shadergen_enable_runtime_cg(const char *cache_dir) { (void)cache_dir; }
+void vgcx_shadergen_set_miss_callback(VgcxShaderMissFn fn, void *user) { (void)fn; (void)user; }
 void vgcx_copy_tex(void *dest_key, bool clear) { (void)dest_key; (void)clear; g_vgcx.stats.efb_copies++; }
 VgcxResult vgcx_begin_subtarget(void *dest_key, uint16_t width, uint16_t height, bool cc, bool cd) {
     (void)dest_key; (void)width; (void)height; (void)cc; (void)cd; return VGCX_OK;
@@ -78,6 +85,39 @@ void vgcx_submit_primitive(VgcxPrimitive prim, const VgcxVertex *verts, uint32_t
         g_vgcx.stats.draws_culled_cpu++;
         return;
     }
+    g_vgcx.stats.draws_total++;
+    g_vgcx.stats.vertices_submitted += vert_count;
+    if (prim <= VGCX_TRIANGLEFAN) g_vgcx.stats.triangles_submitted += index_count / 3u;
+}
+
+void vgcx_submit_indexed(VgcxPrimitive prim, const VgcxVertex *verts, uint32_t vert_count,
+                         const uint16_t *indices, uint32_t index_count) {
+    if (!g_vgcx.initialized || !g_vgcx.in_frame || !verts || vert_count == 0u) return;
+    uint32_t ic = indices ? index_count : vert_count;
+    if (!indices && prim == VGCX_TRIANGLESTRIP) {
+        if (vert_count < 3u) return;
+        ic = (vert_count - 2u) * 3u;
+    }
+    vgcx_submit_primitive(prim, verts, vert_count, indices, ic);
+}
+
+void vgcx_submit_gpu_indexed(VgcxPrimitive prim, const VgcxGpuVertex *gpu_vbo, uint32_t vert_count,
+                             const uint16_t *gpu_ibo, uint32_t index_count,
+                             uint8_t active_mtx, bool cpu_transformed) {
+    (void)gpu_vbo; (void)gpu_ibo; (void)active_mtx; (void)cpu_transformed;
+    if (!g_vgcx.initialized || !g_vgcx.in_frame || index_count == 0u) return;
+    if (g_vgcx.cull_mode == VGCX_CULL_ALL) { g_vgcx.stats.draws_culled_cpu++; return; }
+    g_vgcx.stats.draws_total++;
+    g_vgcx.stats.vertices_submitted += vert_count;
+    if (prim <= VGCX_TRIANGLEFAN) g_vgcx.stats.triangles_submitted += index_count / 3u;
+}
+
+void vgcx_submit_gpu_indexed_u32(VgcxPrimitive prim, const VgcxGpuVertex *gpu_vbo, uint32_t vert_count,
+                                 const uint32_t *gpu_ibo, uint32_t index_count,
+                                 uint8_t active_mtx, bool cpu_transformed) {
+    (void)gpu_vbo; (void)gpu_ibo; (void)active_mtx; (void)cpu_transformed;
+    if (!g_vgcx.initialized || !g_vgcx.in_frame || index_count == 0u) return;
+    if (g_vgcx.cull_mode == VGCX_CULL_ALL) { g_vgcx.stats.draws_culled_cpu++; return; }
     g_vgcx.stats.draws_total++;
     g_vgcx.stats.vertices_submitted += vert_count;
     if (prim <= VGCX_TRIANGLEFAN) g_vgcx.stats.triangles_submitted += index_count / 3u;
@@ -252,6 +292,7 @@ VgcxResult vgcx_begin_frame(bool manage_pass, const VgcxColor *clear_color, floa
     }
 
     g_vgcx.in_frame = true;
+    g_vgcx.last_bound_pipe = NULL;
     vgcx_apply_viewport_and_scissor();
     return VGCX_OK;
 }
@@ -286,6 +327,7 @@ void vgcx_clear_efb(bool clear_color, bool clear_depth) {
     clr.clear_depth = clear_depth;
     clr.depth       = (float)g_vgcx.clear_z / 16777215.0f;
     vgxm_clear(&clr);
+    g_vgcx.last_bound_pipe = NULL;
 }
 
 uint32_t vgcx_register_external_texture(const VgxmTexture *tex) {
@@ -367,6 +409,7 @@ VgcxResult vgcx_begin_subtarget(void *dest_key, uint16_t width, uint16_t height,
     }
     g_vgcx.active_subtarget = slot;
     g_vgcx.in_frame         = true;
+    g_vgcx.last_bound_pipe  = NULL;
     vgcx_apply_viewport_and_scissor();
     return VGCX_OK;
 }
@@ -375,6 +418,7 @@ VgcxResult vgcx_end_subtarget(void) {
     if (!g_vgcx.initialized || g_vgcx.active_subtarget < 0) return VGCX_ERR_INVALID_ARG;
     VgxmResult mr = vgxm_end_pass();
     g_vgcx.active_subtarget = -1;
+    g_vgcx.last_bound_pipe  = NULL;
     g_vgcx.stats.efb_copies++;
     return (mr == VGXM_OK) ? VGCX_OK : VGCX_ERR_VGXM;
 }

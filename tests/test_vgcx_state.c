@@ -89,10 +89,56 @@ static void test_immediate_and_compat_macros(void) {
     vgcx_shutdown();
 }
 
+static void test_pnmtxidx_and_bulk_indexed(void) {
+    VgcxDesc desc;
+    vgcx_desc_defaults(&desc);
+    assert(vgcx_init(&desc) == VGCX_OK);
+    assert(vgcx_begin_frame(false, NULL, 1.0f) == VGCX_OK);
+
+    /* Regression test: multi-vertex immediate mode with VGCX_VA_PNMTXIDX enabled.
+     * Previously vgcx_matrix_index_1u8 only started vertex 0, causing vertices 1..N to overwrite vertex 0. */
+    vgcx_clear_vtx_desc();
+    vgcx_set_vtx_desc(VGCX_VA_PNMTXIDX, VGCX_DIRECT);
+    vgcx_set_vtx_desc(VGCX_VA_POS, VGCX_DIRECT);
+    vgcx_set_vtx_desc(VGCX_VA_CLR0, VGCX_DIRECT);
+    vgcx_set_cull_mode(VGCX_CULL_NONE);
+
+    vgcx_begin(VGCX_TRIANGLES, VGCX_VTXFMT0, 6);
+    for (int i = 0; i < 6; ++i) {
+        vgcx_matrix_index_1u8((uint8_t)((i % 2) * 3));
+        vgcx_position_3f32((float)i, 0.0f, 0.0f);
+        vgcx_color_4u8(255, 255, 255, 255);
+    }
+    vgcx_end();
+
+    /* Bulk indexed & strip submission */
+    VgcxVertex verts[4];
+    for (int i = 0; i < 4; ++i) {
+        verts[i].pos[0] = (float)i; verts[i].pos[1] = 0.0f; verts[i].pos[2] = 0.0f;
+        verts[i].nrm[0] = 0.0f; verts[i].nrm[1] = 0.0f; verts[i].nrm[2] = 1.0f;
+        verts[i].col0[0] = 255; verts[i].col0[1] = 255; verts[i].col0[2] = 255; verts[i].col0[3] = 255;
+        verts[i].col1[0] = 255; verts[i].col1[1] = 255; verts[i].col1[2] = 255; verts[i].col1[3] = 255;
+        verts[i].pnmtx = 0;
+    }
+    const uint16_t idx[6] = { 0, 1, 2, 0, 2, 3 };
+    vgcx_submit_indexed(VGCX_TRIANGLES, verts, 4, idx, 6);
+    vgcx_submit_indexed(VGCX_TRIANGLESTRIP, verts, 4, NULL, 0);
+
+    VgcxStats st;
+    vgcx_get_stats(&st);
+    assert(st.draws_total == 3u);
+    assert(st.vertices_submitted == 14u);
+    assert(st.triangles_submitted == 6u);
+
+    assert(vgcx_end_frame() == VGCX_OK);
+    vgcx_shutdown();
+}
+
 int main(void) {
     test_projection_conversion();
     test_shader_tier_selection();
     test_immediate_and_compat_macros();
-    printf("[PASS] test_vgcx_state (projection math, tier selection, immediate mode, GX compat)\n");
+    test_pnmtxidx_and_bulk_indexed();
+    printf("[PASS] test_vgcx_state (projection math, tier selection, immediate mode, PNMTXIDX, bulk indexed)\n");
     return 0;
 }

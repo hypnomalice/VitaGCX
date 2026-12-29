@@ -250,6 +250,40 @@ void vgcx_call_display_list(const void *list, uint32_t nbytes);
 /** Clear memoized display list geometry cache (call when dynamic DL memory is overwritten). */
 void vgcx_invalidate_dl_cache(void);
 
+/** 64-byte SGX543 cache-line-aligned GPU vertex layout used by all VitaGCX pipelines. */
+typedef struct {
+    float   pos[3];
+    float   nrm[3];
+    uint8_t col0[4];
+    uint8_t col1[4];
+    float   uv01[4]; /* xy = uv0, zw = uv1 */
+    float   uv23[4]; /* xy = uv2, zw = uv3 */
+} VgcxGpuVertex;
+
+/**
+ * Fast bulk primitive submission bypassing per-vertex immediate-mode calls.
+ * When `indices` is NULL, generates sequential indices (converting VGCX_TRIANGLESTRIP
+ * into indexed triangles with GX alternating winding automatically).
+ */
+void vgcx_submit_indexed(VgcxPrimitive prim, const VgcxVertex *verts, uint32_t vert_count,
+                         const uint16_t *indices, uint32_t index_count);
+
+/**
+ * Zero-copy GPU primitive submission using caller-managed GPU-mapped VgcxGpuVertex and
+ * 16-bit index buffers (either persistent VgxmBuffer memory or vgxm_alloc_transient memory).
+ */
+void vgcx_submit_gpu_indexed(VgcxPrimitive prim, const VgcxGpuVertex *gpu_vbo, uint32_t vert_count,
+                             const uint16_t *gpu_ibo, uint32_t index_count,
+                             uint8_t active_mtx, bool cpu_transformed);
+
+/**
+ * Zero-copy GPU primitive submission using caller-managed GPU-mapped VgcxGpuVertex and
+ * 32-bit index buffers (ideal for persistent multi-mesh static geometry pools > 65535 verts).
+ */
+void vgcx_submit_gpu_indexed_u32(VgcxPrimitive prim, const VgcxGpuVertex *gpu_vbo, uint32_t vert_count,
+                                 const uint32_t *gpu_ibo, uint32_t index_count,
+                                 uint8_t active_mtx, bool cpu_transformed);
+
 /* =========================================================================
  * Pure State Helpers (Also Host-Testable)
  * ========================================================================= */

@@ -515,6 +515,60 @@ VgcxResult vgcx_tex_cmpr_to_dxt1(const void *cmpr_src, uint32_t width, uint32_t 
     return VGCX_OK;
 }
 
+VgcxResult vgcx_tex_untile_c4_p4(const void *c4_src, uint32_t width, uint32_t height,
+                                 uint8_t *out_p4) {
+    if (!c4_src || !out_p4 || width == 0u || height == 0u) {
+        return VGCX_ERR_INVALID_ARG;
+    }
+    const uint8_t *src = (const uint8_t *)c4_src;
+    const size_t row_bytes = ((size_t)width + 1u) / 2u;
+    memset(out_p4, 0, row_bytes * (size_t)height);
+
+    for (uint32_t by = 0; by < height; by += 8u) {
+        for (uint32_t bx = 0; bx < width; bx += 8u) {
+            for (uint32_t py = 0; py < 8u; ++py) {
+                uint32_t y = by + py;
+                uint8_t *dst_row = (y < height) ? (out_p4 + (size_t)y * row_bytes) : NULL;
+                for (uint32_t px = 0; px < 8u; px += 2u) {
+                    uint8_t byte = *src++;
+                    if (dst_row) {
+                        uint32_t x = bx + px;
+                        if (x + 1u < width) {
+                            /* GC stores even pixel in high nibble, odd in low nibble;
+                             * SGX543 P4 expects even pixel in low nibble, odd in high nibble. */
+                            dst_row[x >> 1] = (uint8_t)((byte >> 4) | ((byte & 0x0Fu) << 4));
+                        } else if (x < width) {
+                            dst_row[x >> 1] = (uint8_t)(byte >> 4);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return VGCX_OK;
+}
+
+VgcxResult vgcx_tex_untile_c8_p8(const void *c8_src, uint32_t width, uint32_t height,
+                                 uint8_t *out_p8) {
+    if (!c8_src || !out_p8 || width == 0u || height == 0u) {
+        return VGCX_ERR_INVALID_ARG;
+    }
+    const uint8_t *src = (const uint8_t *)c8_src;
+    for (uint32_t by = 0; by < height; by += 4u) {
+        for (uint32_t bx = 0; bx < width; bx += 8u) {
+            for (uint32_t py = 0; py < 4u; ++py) {
+                uint32_t y = by + py;
+                if (y < height) {
+                    uint32_t copy_w = (bx + 8u <= width) ? 8u : (width - bx);
+                    memcpy(out_p8 + (size_t)y * width + bx, src, copy_w);
+                }
+                src += 8u;
+            }
+        }
+    }
+    return VGCX_OK;
+}
+
 uint64_t vgcx_tex_hash_bytes(const void *data, size_t bytes) {
     uint64_t h = 0xCBF29CE484222325ull;
     if (!data || bytes == 0u) return h;
