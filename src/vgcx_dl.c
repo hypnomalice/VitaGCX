@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include <vitagcx/vitagcx_dl.h>
+#include "vgcx_internal.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -427,4 +427,69 @@ uint64_t vgcx_dl_hash_layout(const VgcxVertexLayout *layout, uint8_t vat_mask) {
     h ^= layout->default_pnmtx;
     h *= 0x100000001B3ull;
     return h;
+}
+
+uint8_t vgcx_dl_prim_kind(VgcxPrimitive prim) {
+    if (prim == VGCX_LINES || prim == VGCX_LINESTRIP) return 1u;
+    if (prim == VGCX_POINTS)                          return 2u;
+    return 0u; /* QUADS, TRIANGLES, TRIANGLESTRIP, TRIANGLEFAN all triangulate to triangle list */
+}
+
+VgcxPrimitive vgcx_dl_canonical_prim(uint8_t prim_kind) {
+    if (prim_kind == 1u) return VGCX_LINES;
+    if (prim_kind == 2u) return VGCX_POINTS;
+    return VGCX_TRIANGLES;
+}
+
+void vgcx_dl_merger_init(VgcxDlMerger *m) {
+    if (!m) return;
+    memset(m, 0, sizeof(*m));
+}
+
+void vgcx_dl_merger_free(VgcxDlMerger *m) {
+    if (!m) return;
+    free(m->verts);
+    free(m->indices32);
+    memset(m, 0, sizeof(*m));
+}
+
+bool vgcx_dl_merger_append(VgcxDlMerger *m, VgcxPrimitive prim,
+                           const VgcxGpuVertex *verts, uint32_t vcount,
+                           const uint16_t *indices, uint32_t icount) {
+    if (!m || !verts || !indices || vcount == 0u || icount == 0u) return false;
+    uint8_t kind = vgcx_dl_prim_kind(prim);
+    if (!m->has_prim) {
+        m->prim_kind = kind;
+        m->has_prim  = true;
+    } else if (m->prim_kind != kind) {
+        return false;
+    }
+
+    if (m->vcount + vcount > m->vcap) {
+        uint32_t ncap = m->vcap ? m->vcap * 2u : 128u;
+        while (ncap < m->vcount + vcount) ncap *= 2u;
+        VgcxGpuVertex *nv = (VgcxGpuVertex *)realloc(m->verts, (size_t)ncap * sizeof(VgcxGpuVertex));
+        if (!nv) return false;
+        m->verts = nv;
+        m->vcap  = ncap;
+    }
+    if (m->icount + icount > m->icap) {
+        uint32_t ncap = m->icap ? m->icap * 2u : 256u;
+        while (ncap < m->icount + icount) ncap *= 2u;
+        uint32_t *ni = (uint32_t *)realloc(m->indices32, (size_t)ncap * sizeof(uint32_t));
+        if (!ni) return false;
+        m->indices32 = ni;
+        m->icap      = ncap;
+    }
+
+    uint32_t base_v = m->vcount;
+    memcpy(m->verts + base_v, verts, (size_t)vcount * sizeof(VgcxGpuVertex));
+    uint32_t *dst_i = m->indices32 + m->icount;
+    for (uint32_t k = 0; k < icount; ++k) {
+        dst_i[k] = base_v + (uint32_t)indices[k];
+    }
+    m->vcount += vcount;
+    m->icount += icount;
+    m->prim_count++;
+    return true;
 }

@@ -96,6 +96,7 @@ typedef struct {
     /* Vertex uniforms */
     VgxmUniform  u_proj;
     VgxmUniform  u_mv;
+    VgxmUniform  u_mvp;
     VgxmUniform  u_nrm_mtx;
     VgxmUniform  u_chan_ctrl;
     VgxmUniform  u_chan_mat;
@@ -175,6 +176,7 @@ typedef struct {
     uint32_t     vert_count;
     uint32_t     index_count;
     bool         multi_mtx;
+    bool         idx_u32;
     VgxmBuffer  *vbo;
     VgxmBuffer  *ibo;
     bool         in_use;
@@ -405,6 +407,34 @@ void vgcx_state_reset_defaults(VgcxState *st);
 void vgcx_apply_viewport_and_scissor(void);
 void vgcx_submit_primitive(VgcxPrimitive prim, const VgcxVertex *verts, uint32_t vert_count,
                           const uint16_t *indices, uint32_t index_count);
+
+/* Internal compact texture untilers (RGB565, IA8/IA4->L8A8, I8/I4->U8) */
+VgcxResult vgcx_tex_untile_rgb565(const void *src, uint32_t width, uint32_t height, uint16_t *out_rgb565);
+VgcxResult vgcx_tex_untile_ia8_l8a8(const void *src, uint32_t width, uint32_t height, uint8_t *out_l8a8);
+VgcxResult vgcx_tex_untile_ia4_l8a8(const void *src, uint32_t width, uint32_t height, uint8_t *out_l8a8);
+VgcxResult vgcx_tex_untile_i8_u8(const void *src, uint32_t width, uint32_t height, uint8_t *out_u8);
+VgcxResult vgcx_tex_untile_i4_u8(const void *src, uint32_t width, uint32_t height, uint8_t *out_u8);
+
+/* Internal multi-primitive Display List merger (accumulates compatible strips/fans/quads into 1 VBO + 1 IBO) */
+typedef struct {
+    VgcxGpuVertex *verts;
+    uint32_t       vcount;
+    uint32_t       vcap;
+    uint32_t      *indices32;
+    uint32_t       icount;
+    uint32_t       icap;
+    uint32_t       prim_count;
+    uint8_t        prim_kind; /* 0=tri, 1=line, 2=point */
+    bool           has_prim;
+} VgcxDlMerger;
+
+uint8_t       vgcx_dl_prim_kind(VgcxPrimitive prim);
+VgcxPrimitive vgcx_dl_canonical_prim(uint8_t prim_kind);
+void          vgcx_dl_merger_init(VgcxDlMerger *m);
+void          vgcx_dl_merger_free(VgcxDlMerger *m);
+bool          vgcx_dl_merger_append(VgcxDlMerger *m, VgcxPrimitive prim,
+                                    const VgcxGpuVertex *verts, uint32_t vcount,
+                                    const uint16_t *indices, uint32_t icount);
 
 #ifndef VITAGCX_HOST_ONLY
 VgcxResult vgcx_render_init(void);

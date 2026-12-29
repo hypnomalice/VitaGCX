@@ -11,6 +11,7 @@
 static void resolve_vert_uniforms(VgcxShaderProgram *p, const VgxmShader *vs) {
     p->u_proj       = vgxm_shader_uniform(vs, "u_proj");
     p->u_mv         = vgxm_shader_uniform(vs, "u_mv");
+    p->u_mvp        = vgxm_shader_uniform(vs, "u_mvp");
     p->u_nrm_mtx    = vgxm_shader_uniform(vs, "u_nrm_mtx");
     p->u_chan_ctrl  = vgxm_shader_uniform(vs, "u_chan_ctrl");
     p->u_chan_mat   = vgxm_shader_uniform(vs, "u_chan_mat");
@@ -639,6 +640,9 @@ const VgxmTexture *vgcx_resolve_bound_texture(uint32_t map_idx) {
     td.wrap_v     = to_vgxm_wrap(obj->wrap_t);
 
     VgxmTexture *gpu_tex = NULL;
+    const bool is_pot = (obj->width >= 8u && obj->height >= 8u &&
+                         (obj->width & (obj->width - 1u)) == 0u &&
+                         (obj->height & (obj->height - 1u)) == 0u);
 
     /* Fast path: Direct GC CMPR -> SGX543 DXT1 (8x CDRAM savings, power-of-two multiples of 4) */
     if (obj->format == VGCX_TF_CMPR && g_vgcx.desc.direct_cmpr_dxt1 &&
@@ -647,11 +651,16 @@ const VgxmTexture *vgcx_resolve_bound_texture(uint32_t map_idx) {
         uint8_t *dxt_buf = ensure_tex_scratch(dxt_bytes);
         if (dxt_buf) {
             if (vgcx_tex_cmpr_to_dxt1(obj->data, obj->width, obj->height, dxt_buf) == VGCX_OK) {
-                td.format       = VGXM_TEX_DXT1;
-                td.swizzled     = false;
-                td.initial_data = dxt_buf;
+                td.format        = VGXM_TEX_DXT1;
+                td.swizzled      = is_pot;
+                td.initial_data  = dxt_buf;
                 td.initial_bytes = dxt_bytes;
                 gpu_tex = vgxm_texture_create(&td);
+                if (!gpu_tex) {
+                    td.domain = VGXM_MEM_LPDDR;
+                    gpu_tex = vgxm_texture_create(&td);
+                    td.domain = VGXM_MEM_CDRAM;
+                }
             }
         }
     }
@@ -691,6 +700,72 @@ const VgxmTexture *vgcx_resolve_bound_texture(uint32_t map_idx) {
         }
     }
 
+    /* Fast path 3: Native compact formats (RGB565 -> 2x, IA8/IA4 -> L8A8 2x, I8/I4 -> U8_RRRR 4x CDRAM savings) */
+    if (!gpu_tex && obj->format == VGCX_TF_RGB565) {
+        size_t sz = (size_t)obj->width * (size_t)obj->height * 2u;
+        uint8_t *buf = ensure_tex_scratch(sz);
+        if (buf && vgcx_tex_untile_rgb565(obj->data, obj->width, obj->height, (uint16_t *)buf) == VGCX_OK) {
+            td.format        = VGXM_TEX_RGB565;
+            td.swizzled      = g_vgcx.desc.swizzle_textures && is_pot;
+            td.initial_data  = buf;
+            td.initial_bytes = sz;
+            gpu_tex = vgxm_texture_create(&td);
+            if (!gpu_tex) {
+                td.domain = VGXM_MEM_LPDDR;
+                gpu_tex = vgxm_texture_create(&td);
+                td.domain = VGXM_MEM_CDRAM;
+            }
+        }
+    }
+
+    if (!gpu_tex && (obj->format == VGCX_TF_IA8 || obj->format == VGCX_CTF_RA8 ||
+                     obj->format == VGCX_TF_IA4 || obj->format == VGCX_CTF_RA4)) {
+        size_t sz = (size_t)obj->width * (size_t)obj->height * 2u;
+        uint8_t *buf = ensure_tex_scratch(sz);
+        bool is_ia8 = (obj->format == VGCX_TF_IA8 || obj->format == VGCX_CTF_RA8);
+        if (buf && (is_ia8 ? vgcx_tex_untile_ia8_l8a8(obj->data, obj->width, obj->height, buf)
+                           : vgcx_tex_untile_ia4_l8a8(obj->data, obj->width, obj->height, buf)) == VGCX_OK) {
+            td.format        = VGXM_TEX_L8A8;
+            td.swizzled      = g_vgcx.desc.swizzle_textures && is_pot;
+            td.initial_data  = buf;
+            td.initial_bytes = sz;
+            gpu_tex = vgxm_texture_create(&td);
+            if (!gpu_tex) {
+                td.domain = VGXM_MEM_LPDDR;
+                gpu_tex = vgxm_texture_create(&td);
+                td.domain = VGXM_MEM_CDRAM;
+            }
+        }
+    }
+
+    if (!gpu_tex && (obj->format == VGCX_TF_I8 || obj->format == VGCX_TF_I4 || obj->format == VGCX_TF_Z8)) {
+        size_t sz = (size_t)obj->width * (size_t)obj->height;
+        uint8_t *buf = ensure_tex_scratch(sz);
+        bool is_i4 = (obj->format == VGCX_TF_I4);
+        if (buf && (is_i4 ? vgcx_tex_untile_i4_u8(obj->data, obj->width, obj->height, buf)
+                          : vgcx_tex_untile_i8_u8(obj->data, obj->width, obj->height, buf)) == VGCX_OK) {
+            td.format        = VGXM_TEX_U8;
+            td.swizzled      = g_vgcx.desc.swizzle_textures && is_pot;
+            td.initial_data  = buf;
+            td.initial_bytes = sz;
+            gpu_tex = vgxm_texture_create(&td);
+            if (!gpu_tex) {
+                td.domain = VGXM_MEM_LPDDR;
+                gpu_tex = vgxm_texture_create(&td);
+                td.domain = VGXM_MEM_CDRAM;
+            }
+            if (gpu_tex) {
+                /* Set exact GC hardware channel swizzle: I4/I8 -> (I,I,I,I), Z8 -> (Z,Z,Z,1) */
+                SceGxmTexture *raw = (SceGxmTexture *)vgxm_texture_raw(gpu_tex);
+                if (raw) {
+                    sceGxmTextureSetFormat(raw, (obj->format == VGCX_TF_Z8)
+                                           ? SCE_GXM_TEXTURE_FORMAT_U8_1RRR
+                                           : SCE_GXM_TEXTURE_FORMAT_U8_RRRR);
+                }
+            }
+        }
+    }
+
     /* Universal path: decode GC tiled format to linear RGBA8, then optionally Morton-swizzle */
     if (!gpu_tex) {
         size_t rgba_bytes = (size_t)obj->width * (size_t)obj->height * 4u;
@@ -716,12 +791,9 @@ const VgxmTexture *vgcx_resolve_bound_texture(uint32_t map_idx) {
 
         if (vgcx_tex_decode_rgba8(obj->data, obj->format, obj->width, obj->height,
                                  tlut_ptr, tlut_cnt, rgba_buf) == VGCX_OK) {
-            bool is_pot = (obj->width >= 8u && obj->height >= 8u &&
-                           (obj->width & (obj->width - 1u)) == 0u &&
-                           (obj->height & (obj->height - 1u)) == 0u);
-            td.format       = VGXM_TEX_RGBA8;
-            td.swizzled     = g_vgcx.desc.swizzle_textures && is_pot;
-            td.initial_data = rgba_buf;
+            td.format        = VGXM_TEX_RGBA8;
+            td.swizzled      = g_vgcx.desc.swizzle_textures && is_pot;
+            td.initial_data  = rgba_buf;
             td.initial_bytes = rgba_bytes;
             gpu_tex = vgxm_texture_create(&td);
             if (!gpu_tex) {
@@ -866,11 +938,40 @@ static void upload_uniforms(const VgcxShaderProgram *prog, uint8_t tier_idx,
     /* ---- Vertex Uniforms ---- */
     void *vbuf = vgxm_reserve_vertex_uniforms();
     if (vbuf) {
+        uint8_t ms = (active_mtx < VGCX_MAX_POS_MTX) ? active_mtx : g_vgcx.cur_mtx;
+        if (prog->u_mvp.param) {
+            if (cpu_transformed) {
+                write_u_f32(vbuf, prog->u_mvp, &g_vgcx.proj_gxm[0][0], 16u);
+            } else {
+                float mvp[16];
+                const float (*P)[4] = g_vgcx.proj_gxm;
+                const float (*M)[4] = g_vgcx.pos_mtx[ms];
+#if defined(__ARM_NEON)
+                float32x4_t m0 = vld1q_f32(M[0]);
+                float32x4_t m1 = vld1q_f32(M[1]);
+                float32x4_t m2 = vld1q_f32(M[2]);
+                for (int r = 0; r < 4; ++r) {
+                    float32x4_t acc = vmulq_n_f32(m0, P[r][0]);
+                    acc = vmlaq_n_f32(acc, m1, P[r][1]);
+                    acc = vmlaq_n_f32(acc, m2, P[r][2]);
+                    vst1q_f32(&mvp[r * 4], acc);
+                    mvp[r * 4 + 3] += P[r][3];
+                }
+#else
+                for (int r = 0; r < 4; ++r) {
+                    mvp[r * 4 + 0] = P[r][0] * M[0][0] + P[r][1] * M[1][0] + P[r][2] * M[2][0];
+                    mvp[r * 4 + 1] = P[r][0] * M[0][1] + P[r][1] * M[1][1] + P[r][2] * M[2][1];
+                    mvp[r * 4 + 2] = P[r][0] * M[0][2] + P[r][1] * M[1][2] + P[r][2] * M[2][2];
+                    mvp[r * 4 + 3] = P[r][0] * M[0][3] + P[r][1] * M[1][3] + P[r][2] * M[2][3] + P[r][3];
+                }
+#endif
+                write_u_f32(vbuf, prog->u_mvp, mvp, 16u);
+            }
+        }
         if (prog->u_proj.param) {
             write_u_f32(vbuf, prog->u_proj, &g_vgcx.proj_gxm[0][0], 16u);
         }
 
-        uint8_t ms = (active_mtx < VGCX_MAX_POS_MTX) ? active_mtx : g_vgcx.cur_mtx;
         if (prog->u_mv.param) {
             const float *mv_ptr = cpu_transformed ? kId34 : &g_vgcx.pos_mtx[ms][0][0];
             write_u_f32(vbuf, prog->u_mv, mv_ptr, 12u);
@@ -1238,53 +1339,83 @@ static void pack_gpu_vertices(const VgcxVertex *src, uint32_t count,
     *out_cpu_transformed = multi;
     if (out_active_mtx) *out_active_mtx = first_mtx;
 
+#if defined(__ARM_NEON)
+    uint8_t cur_s = 0xFFu;
+    float32x4_t px_v = vdupq_n_f32(0.0f), py_v = px_v, pz_v = px_v, pt_v = px_v;
+    float32x4_t nx_v = px_v, ny_v = px_v, nz_v = px_v;
+#endif
+
     for (uint32_t i = 0; i < count; ++i) {
         const VgcxVertex *v = &src[i];
-        VgcxGpuVertex *o = &dst[i];
+        VgcxGpuVertex tmp __attribute__((aligned(16)));
         if (multi) {
             uint8_t s = (v->pnmtx < VGCX_MAX_POS_MTX) ? v->pnmtx : 0u;
+#if defined(__ARM_NEON)
+            if (s != cur_s) {
+                cur_s = s;
+                const VgxMtx34 *pm = &g_vgcx.pos_mtx[s];
+                const VgxMtx34 *nm = &g_vgcx.nrm_mtx[s];
+                const float px_arr[4] = { (*pm)[0][0], (*pm)[1][0], (*pm)[2][0], 0.0f };
+                const float py_arr[4] = { (*pm)[0][1], (*pm)[1][1], (*pm)[2][1], 0.0f };
+                const float pz_arr[4] = { (*pm)[0][2], (*pm)[1][2], (*pm)[2][2], 0.0f };
+                const float pt_arr[4] = { (*pm)[0][3], (*pm)[1][3], (*pm)[2][3], 0.0f };
+                px_v = vld1q_f32(px_arr);
+                py_v = vld1q_f32(py_arr);
+                pz_v = vld1q_f32(pz_arr);
+                pt_v = vld1q_f32(pt_arr);
+
+                const float nx_arr[4] = { (*nm)[0][0], (*nm)[1][0], (*nm)[2][0], 0.0f };
+                const float ny_arr[4] = { (*nm)[0][1], (*nm)[1][1], (*nm)[2][1], 0.0f };
+                const float nz_arr[4] = { (*nm)[0][2], (*nm)[1][2], (*nm)[2][2], 0.0f };
+                nx_v = vld1q_f32(nx_arr);
+                ny_v = vld1q_f32(ny_arr);
+                nz_v = vld1q_f32(nz_arr);
+            }
+            float32x4_t pv = vmlaq_n_f32(pt_v, px_v, v->pos[0]);
+            pv = vmlaq_n_f32(pv, py_v, v->pos[1]);
+            pv = vmlaq_n_f32(pv, pz_v, v->pos[2]);
+            tmp.pos[0] = vgetq_lane_f32(pv, 0);
+            tmp.pos[1] = vgetq_lane_f32(pv, 1);
+            tmp.pos[2] = vgetq_lane_f32(pv, 2);
+
+            float32x4_t nv = vmulq_n_f32(nx_v, v->nrm[0]);
+            nv = vmlaq_n_f32(nv, ny_v, v->nrm[1]);
+            nv = vmlaq_n_f32(nv, nz_v, v->nrm[2]);
+            tmp.nrm[0] = vgetq_lane_f32(nv, 0);
+            tmp.nrm[1] = vgetq_lane_f32(nv, 1);
+            tmp.nrm[2] = vgetq_lane_f32(nv, 2);
+#else
             const VgxMtx34 *pm = &g_vgcx.pos_mtx[s];
             const VgxMtx34 *nm = &g_vgcx.nrm_mtx[s];
-#if defined(__ARM_NEON)
-            const float px_arr[4] = { (*pm)[0][0], (*pm)[1][0], (*pm)[2][0], 0.0f };
-            const float py_arr[4] = { (*pm)[0][1], (*pm)[1][1], (*pm)[2][1], 0.0f };
-            const float pz_arr[4] = { (*pm)[0][2], (*pm)[1][2], (*pm)[2][2], 0.0f };
-            const float pt_arr[4] = { (*pm)[0][3], (*pm)[1][3], (*pm)[2][3], 0.0f };
-            float32x4_t pv = vld1q_f32(pt_arr);
-            pv = vmlaq_n_f32(pv, vld1q_f32(px_arr), v->pos[0]);
-            pv = vmlaq_n_f32(pv, vld1q_f32(py_arr), v->pos[1]);
-            pv = vmlaq_n_f32(pv, vld1q_f32(pz_arr), v->pos[2]);
-            o->pos[0] = vgetq_lane_f32(pv, 0);
-            o->pos[1] = vgetq_lane_f32(pv, 1);
-            o->pos[2] = vgetq_lane_f32(pv, 2);
-
-            const float nx_arr[4] = { (*nm)[0][0], (*nm)[1][0], (*nm)[2][0], 0.0f };
-            const float ny_arr[4] = { (*nm)[0][1], (*nm)[1][1], (*nm)[2][1], 0.0f };
-            const float nz_arr[4] = { (*nm)[0][2], (*nm)[1][2], (*nm)[2][2], 0.0f };
-            float32x4_t nv = vmulq_n_f32(vld1q_f32(nx_arr), v->nrm[0]);
-            nv = vmlaq_n_f32(nv, vld1q_f32(ny_arr), v->nrm[1]);
-            nv = vmlaq_n_f32(nv, vld1q_f32(nz_arr), v->nrm[2]);
-            o->nrm[0] = vgetq_lane_f32(nv, 0);
-            o->nrm[1] = vgetq_lane_f32(nv, 1);
-            o->nrm[2] = vgetq_lane_f32(nv, 2);
-#else
-            o->pos[0] = (*pm)[0][0] * v->pos[0] + (*pm)[0][1] * v->pos[1] + (*pm)[0][2] * v->pos[2] + (*pm)[0][3];
-            o->pos[1] = (*pm)[1][0] * v->pos[0] + (*pm)[1][1] * v->pos[1] + (*pm)[1][2] * v->pos[2] + (*pm)[1][3];
-            o->pos[2] = (*pm)[2][0] * v->pos[0] + (*pm)[2][1] * v->pos[1] + (*pm)[2][2] * v->pos[2] + (*pm)[2][3];
-            o->nrm[0] = (*nm)[0][0] * v->nrm[0] + (*nm)[0][1] * v->nrm[1] + (*nm)[0][2] * v->nrm[2];
-            o->nrm[1] = (*nm)[1][0] * v->nrm[0] + (*nm)[1][1] * v->nrm[1] + (*nm)[1][2] * v->nrm[2];
-            o->nrm[2] = (*nm)[2][0] * v->nrm[0] + (*nm)[2][1] * v->nrm[1] + (*nm)[2][2] * v->nrm[2];
+            tmp.pos[0] = (*pm)[0][0] * v->pos[0] + (*pm)[0][1] * v->pos[1] + (*pm)[0][2] * v->pos[2] + (*pm)[0][3];
+            tmp.pos[1] = (*pm)[1][0] * v->pos[0] + (*pm)[1][1] * v->pos[1] + (*pm)[1][2] * v->pos[2] + (*pm)[1][3];
+            tmp.pos[2] = (*pm)[2][0] * v->pos[0] + (*pm)[2][1] * v->pos[1] + (*pm)[2][2] * v->pos[2] + (*pm)[2][3];
+            tmp.nrm[0] = (*nm)[0][0] * v->nrm[0] + (*nm)[0][1] * v->nrm[1] + (*nm)[0][2] * v->nrm[2];
+            tmp.nrm[1] = (*nm)[1][0] * v->nrm[0] + (*nm)[1][1] * v->nrm[1] + (*nm)[1][2] * v->nrm[2];
+            tmp.nrm[2] = (*nm)[2][0] * v->nrm[0] + (*nm)[2][1] * v->nrm[1] + (*nm)[2][2] * v->nrm[2];
 #endif
         } else {
-            o->pos[0] = v->pos[0]; o->pos[1] = v->pos[1]; o->pos[2] = v->pos[2];
-            o->nrm[0] = v->nrm[0]; o->nrm[1] = v->nrm[1]; o->nrm[2] = v->nrm[2];
+            tmp.pos[0] = v->pos[0]; tmp.pos[1] = v->pos[1]; tmp.pos[2] = v->pos[2];
+            tmp.nrm[0] = v->nrm[0]; tmp.nrm[1] = v->nrm[1]; tmp.nrm[2] = v->nrm[2];
         }
-        memcpy(o->col0, v->col0, 4u);
-        memcpy(o->col1, v->col1, 4u);
-        o->uv01[0] = v->uv[0][0]; o->uv01[1] = v->uv[0][1];
-        o->uv01[2] = v->uv[1][0]; o->uv01[3] = v->uv[1][1];
-        o->uv23[0] = v->uv[2][0]; o->uv23[1] = v->uv[2][1];
-        o->uv23[2] = v->uv[3][0]; o->uv23[3] = v->uv[3][1];
+        memcpy(tmp.col0, v->col0, 4u);
+        memcpy(tmp.col1, v->col1, 4u);
+        tmp.uv01[0] = v->uv[0][0]; tmp.uv01[1] = v->uv[0][1];
+        tmp.uv01[2] = v->uv[1][0]; tmp.uv01[3] = v->uv[1][1];
+        tmp.uv23[0] = v->uv[2][0]; tmp.uv23[1] = v->uv[2][1];
+        tmp.uv23[2] = v->uv[3][0]; tmp.uv23[3] = v->uv[3][1];
+
+        /* Stream full 64B vertex sequentially into uncached GPU transient memory */
+#if defined(__ARM_NEON)
+        const uint32_t *s32 = (const uint32_t *)&tmp;
+        uint32_t       *d32 = (uint32_t *)&dst[i];
+        vst1q_u32(d32 + 0u,  vld1q_u32(s32 + 0u));
+        vst1q_u32(d32 + 4u,  vld1q_u32(s32 + 4u));
+        vst1q_u32(d32 + 8u,  vld1q_u32(s32 + 8u));
+        vst1q_u32(d32 + 12u, vld1q_u32(s32 + 12u));
+#else
+        dst[i] = tmp;
+#endif
     }
 }
 
@@ -1416,7 +1547,8 @@ static VgcxSpecShaderEntry *resolve_spec_shader(bool is_vert, uint64_t hash,
 static void issue_gpu_draw(VgcxPrimitive prim, const void *gpu_vbo, uint32_t vert_count,
                            const void *gpu_ibo, uint32_t index_count,
                            bool cpu_transformed, uint8_t active_mtx, bool idx_u32) {
-    if (!g_vgcx.initialized || !g_vgcx.in_frame || !gpu_vbo || !gpu_ibo || index_count == 0u) return;
+    if (!g_vgcx.initialized || !g_vgcx.in_frame || !gpu_vbo ||
+        (gpu_ibo ? (index_count == 0u) : (vert_count == 0u))) return;
 
     if (g_vgcx.cull_mode == VGCX_CULL_ALL) {
         g_vgcx.stats.draws_culled_cpu++;
@@ -1595,10 +1727,17 @@ static void issue_gpu_draw(VgcxPrimitive prim, const void *gpu_vbo, uint32_t ver
     g_vgcx.hw_state_valid = true;
 
     VgxmPrimitive gxm_prim = VGXM_PRIM_TRIANGLES;
-    if (prim == VGCX_LINES || prim == VGCX_LINESTRIP) gxm_prim = VGXM_PRIM_LINES;
-    else if (prim == VGCX_POINTS)                    gxm_prim = VGXM_PRIM_POINTS;
-
-    vgxm_draw_indexed(gxm_prim, idx_u32 ? VGXM_INDEX_U32 : VGXM_INDEX_U16, gpu_ibo, index_count);
+    if (!gpu_ibo) {
+        if (prim == VGCX_TRIANGLESTRIP)                      gxm_prim = VGXM_PRIM_TRIANGLE_STRIP;
+        else if (prim == VGCX_TRIANGLEFAN)                   gxm_prim = VGXM_PRIM_TRIANGLE_FAN;
+        else if (prim == VGCX_LINES || prim == VGCX_LINESTRIP) gxm_prim = VGXM_PRIM_LINES;
+        else if (prim == VGCX_POINTS)                        gxm_prim = VGXM_PRIM_POINTS;
+        vgxm_draw(gxm_prim, 0u, vert_count);
+    } else {
+        if (prim == VGCX_LINES || prim == VGCX_LINESTRIP) gxm_prim = VGXM_PRIM_LINES;
+        else if (prim == VGCX_POINTS)                     gxm_prim = VGXM_PRIM_POINTS;
+        vgxm_draw_indexed(gxm_prim, idx_u32 ? VGXM_INDEX_U32 : VGXM_INDEX_U16, gpu_ibo, index_count);
+    }
 
     g_vgcx.stats.draws_total++;
     if (tier_idx == 4u)      g_vgcx.stats.draws_specialized++;
@@ -1606,7 +1745,14 @@ static void issue_gpu_draw(VgcxPrimitive prim, const void *gpu_vbo, uint32_t ver
     else if (tier_idx == 2u) g_vgcx.stats.draws_full_tier++;
     else                     g_vgcx.stats.draws_std_tier++;
     g_vgcx.stats.vertices_submitted += vert_count;
-    if (gxm_prim == VGXM_PRIM_TRIANGLES) g_vgcx.stats.triangles_submitted += index_count / 3u;
+    if (!gpu_ibo) {
+        if (gxm_prim == VGXM_PRIM_TRIANGLES) g_vgcx.stats.triangles_submitted += vert_count / 3u;
+        else if ((gxm_prim == VGXM_PRIM_TRIANGLE_STRIP || gxm_prim == VGXM_PRIM_TRIANGLE_FAN) && vert_count >= 3u) {
+            g_vgcx.stats.triangles_submitted += vert_count - 2u;
+        }
+    } else if (gxm_prim == VGXM_PRIM_TRIANGLES) {
+        g_vgcx.stats.triangles_submitted += index_count / 3u;
+    }
 }
 
 void vgcx_submit_gpu_indexed(VgcxPrimitive prim, const VgcxGpuVertex *gpu_vbo, uint32_t vert_count,
@@ -1645,17 +1791,25 @@ void vgcx_submit_indexed(VgcxPrimitive prim, const VgcxVertex *verts, uint32_t v
         return;
     }
 
-    uint32_t out_ic = vert_count;
-    if (prim == VGCX_TRIANGLESTRIP) {
-        if (vert_count < 3u) return;
-        out_ic = (vert_count - 2u) * 3u;
-    } else if (prim == VGCX_TRIANGLEFAN) {
-        if (vert_count < 3u) return;
-        out_ic = (vert_count - 2u) * 3u;
-    } else if (prim == VGCX_QUADS) {
+    /* Hardware strip/fan/triangle/line/point fast path: use VitaGXM's sequential index buffer
+     * directly (zero transient IBO allocation & zero CPU index expansion). */
+    if (prim != VGCX_QUADS && prim != VGCX_LINESTRIP) {
+        if ((prim == VGCX_TRIANGLESTRIP || prim == VGCX_TRIANGLEFAN) && vert_count < 3u) return;
+        VgcxGpuVertex *gpu_v = (VgcxGpuVertex *)vgxm_alloc_transient((size_t)vert_count * sizeof(VgcxGpuVertex), 16u);
+        if (!gpu_v) return;
+        bool cpu_xform = false;
+        uint8_t active_mtx = g_vgcx.cur_mtx;
+        pack_gpu_vertices(verts, vert_count, gpu_v, &cpu_xform, &active_mtx);
+        issue_gpu_draw(prim, gpu_v, vert_count, NULL, 0u, cpu_xform, active_mtx, false);
+        return;
+    }
+
+    uint32_t out_ic = 0u;
+    if (prim == VGCX_QUADS) {
         if (vert_count < 4u) return;
         out_ic = (vert_count / 4u) * 6u;
-    } else if (prim == VGCX_LINESTRIP) {
+    } else {
+        /* VGCX_LINESTRIP */
         if (vert_count < 2u) return;
         out_ic = (vert_count - 1u) * 2u;
     }
@@ -1668,27 +1822,7 @@ void vgcx_submit_indexed(VgcxPrimitive prim, const VgcxVertex *verts, uint32_t v
     uint8_t active_mtx = g_vgcx.cur_mtx;
     pack_gpu_vertices(verts, vert_count, gpu_v, &cpu_xform, &active_mtx);
 
-    if (prim == VGCX_TRIANGLESTRIP) {
-        uint32_t w = 0u;
-        for (uint32_t i = 0u; i + 2u < vert_count; ++i) {
-            if ((i & 1u) == 0u) {
-                gpu_i[w++] = (uint16_t)i;
-                gpu_i[w++] = (uint16_t)(i + 1u);
-                gpu_i[w++] = (uint16_t)(i + 2u);
-            } else {
-                gpu_i[w++] = (uint16_t)(i + 1u);
-                gpu_i[w++] = (uint16_t)i;
-                gpu_i[w++] = (uint16_t)(i + 2u);
-            }
-        }
-    } else if (prim == VGCX_TRIANGLEFAN) {
-        uint32_t w = 0u;
-        for (uint32_t i = 1u; i + 1u < vert_count; ++i) {
-            gpu_i[w++] = 0u;
-            gpu_i[w++] = (uint16_t)i;
-            gpu_i[w++] = (uint16_t)(i + 1u);
-        }
-    } else if (prim == VGCX_QUADS) {
+    if (prim == VGCX_QUADS) {
         uint32_t w = 0u;
         for (uint32_t i = 0u; i + 3u < vert_count; i += 4u) {
             gpu_i[w++] = (uint16_t)i;
@@ -1698,63 +1832,83 @@ void vgcx_submit_indexed(VgcxPrimitive prim, const VgcxVertex *verts, uint32_t v
             gpu_i[w++] = (uint16_t)(i + 2u);
             gpu_i[w++] = (uint16_t)(i + 3u);
         }
-    } else if (prim == VGCX_LINESTRIP) {
+    } else {
         uint32_t w = 0u;
         for (uint32_t i = 0u; i + 1u < vert_count; ++i) {
             gpu_i[w++] = (uint16_t)i;
             gpu_i[w++] = (uint16_t)(i + 1u);
         }
-    } else {
-        for (uint32_t i = 0u; i < out_ic; ++i) gpu_i[i] = (uint16_t)i;
     }
 
     issue_gpu_draw(prim, gpu_v, vert_count, gpu_i, out_ic, cpu_xform, active_mtx, false);
 }
 
-/* Display list memoization callback */
+/* Multi-primitive Display List memoization capture: merges all compatible strips/fans/quads
+ * in a display list into ONE contiguous VBO + ONE triangulated u16/u32 IBO in CDRAM. */
 typedef struct {
-    uint32_t      prim_count;
-    VgcxPrimitive  prim;
-    VgcxGpuVertex *verts;
-    uint32_t      vcount;
-    uint16_t     *indices;
-    uint32_t      icount;
-    bool          multi_mtx;
-    bool          can_memo;
+    VgcxDlMerger   merger;
+    VgcxGpuVertex *tmp_verts;
+    uint32_t       tmp_vcap;
+    uint8_t        active_mtx;
+    bool           has_mtx;
+    bool           can_memo;
 } DlCapture;
+
+static void dl_flush_captured_transient(DlCapture *cap) {
+    if (!cap->merger.has_prim || cap->merger.vcount == 0u || cap->merger.icount == 0u) return;
+    bool use_u32 = (cap->merger.vcount > 65535u);
+    size_t vbytes = (size_t)cap->merger.vcount * sizeof(VgcxGpuVertex);
+    size_t ibytes = (size_t)cap->merger.icount * (use_u32 ? sizeof(uint32_t) : sizeof(uint16_t));
+    VgcxGpuVertex *tv = (VgcxGpuVertex *)vgxm_alloc_transient(vbytes, 16u);
+    void          *ti = vgxm_alloc_transient(ibytes, 4u);
+    if (tv && ti) {
+        memcpy(tv, cap->merger.verts, vbytes);
+        if (use_u32) {
+            memcpy(ti, cap->merger.indices32, ibytes);
+        } else {
+            uint16_t *ti16 = (uint16_t *)ti;
+            for (uint32_t i = 0; i < cap->merger.icount; ++i) {
+                ti16[i] = (uint16_t)cap->merger.indices32[i];
+            }
+        }
+        issue_gpu_draw(vgcx_dl_canonical_prim(cap->merger.prim_kind), tv, cap->merger.vcount,
+                       ti, cap->merger.icount, false,
+                       cap->has_mtx ? cap->active_mtx : g_vgcx.cur_mtx, use_u32);
+    }
+}
 
 static void dl_exec_cb(VgcxPrimitive prim, const VgcxVertex *verts, uint32_t vert_count,
                        const uint16_t *indices, uint32_t index_count, void *ud) {
     DlCapture *cap = (DlCapture *)ud;
-    if (cap->can_memo && cap->prim_count == 0u && vert_count > 0u && index_count > 0u) {
-        VgcxGpuVertex *gv = (VgcxGpuVertex *)malloc((size_t)vert_count * sizeof(VgcxGpuVertex));
-        uint16_t     *gi = (uint16_t     *)malloc((size_t)index_count * sizeof(uint16_t));
-        if (gv && gi) {
-            bool multi = false;
-            pack_gpu_vertices(verts, vert_count, gv, &multi, NULL);
-            memcpy(gi, indices, (size_t)index_count * sizeof(uint16_t));
-            if (!multi) {
-                cap->prim      = prim;
-                cap->verts     = gv;
-                cap->vcount    = vert_count;
-                cap->indices   = gi;
-                cap->icount    = index_count;
-                cap->multi_mtx = false;
-            } else {
-                free(gv); free(gi);
+    if (cap->can_memo && vert_count > 0u && index_count > 0u) {
+        if (vert_count > cap->tmp_vcap) {
+            uint32_t ncap = cap->tmp_vcap ? cap->tmp_vcap * 2u : 128u;
+            while (ncap < vert_count) ncap *= 2u;
+            VgcxGpuVertex *nv = (VgcxGpuVertex *)realloc(cap->tmp_verts, (size_t)ncap * sizeof(VgcxGpuVertex));
+            if (!nv) {
+                dl_flush_captured_transient(cap);
+                vgcx_dl_merger_free(&cap->merger);
                 cap->can_memo = false;
+                vgcx_submit_primitive(prim, verts, vert_count, indices, index_count);
+                return;
             }
-        } else {
-            free(gv); free(gi);
-            cap->can_memo = false;
+            cap->tmp_verts = nv;
+            cap->tmp_vcap  = ncap;
         }
-    } else {
-        /* Multi-primitive DL: execute directly via transient buffers */
-        free(cap->verts);   cap->verts   = NULL;
-        free(cap->indices); cap->indices = NULL;
+        bool multi = false;
+        uint8_t prim_mtx = g_vgcx.cur_mtx;
+        pack_gpu_vertices(verts, vert_count, cap->tmp_verts, &multi, &prim_mtx);
+        bool mtx_ok = !multi && (!cap->has_mtx || prim_mtx == cap->active_mtx);
+        if (mtx_ok && vgcx_dl_merger_append(&cap->merger, prim, cap->tmp_verts, vert_count, indices, index_count)) {
+            cap->active_mtx = prim_mtx;
+            cap->has_mtx    = true;
+            return;
+        }
+        /* Incompatible mid-DL primitive kind or multi-matrix change: flush merged prefix & fall back */
+        dl_flush_captured_transient(cap);
+        vgcx_dl_merger_free(&cap->merger);
         cap->can_memo = false;
     }
-    cap->prim_count++;
     vgcx_submit_primitive(prim, verts, vert_count, indices, index_count);
 }
 
@@ -1772,7 +1926,7 @@ void vgcx_call_display_list(const void *list, uint32_t nbytes) {
                 e->last_used_frame = g_vgcx.frame_counter;
                 g_vgcx.stats.dl_cache_hits++;
                 issue_gpu_draw(e->prim, vgxm_buffer_ptr(e->vbo), e->vert_count,
-                               vgxm_buffer_ptr(e->ibo), e->index_count, false, g_vgcx.cur_mtx, false);
+                               vgxm_buffer_ptr(e->ibo), e->index_count, false, g_vgcx.cur_mtx, e->idx_u32);
                 return;
             }
             if (!e->in_use) { evict_idx = i; oldest = 0u; }
@@ -1782,14 +1936,30 @@ void vgcx_call_display_list(const void *list, uint32_t nbytes) {
         g_vgcx.stats.dl_cache_misses++;
         DlCapture cap;
         memset(&cap, 0, sizeof(cap));
+        vgcx_dl_merger_init(&cap.merger);
         cap.can_memo = (g_vgcx.layout.vcd[VGCX_VA_PNMTXIDX] == VGCX_NONE);
         vgcx_dl_parse(list, nbytes, &g_vgcx.layout, dl_exec_cb, &cap);
 
-        if (cap.can_memo && cap.prim_count == 1u && cap.verts && cap.indices) {
-            VgxmBufferDesc vbd = { (size_t)cap.vcount * sizeof(VgcxGpuVertex), 16u, VGXM_MEM_CDRAM, cap.verts };
-            VgxmBufferDesc ibd = { (size_t)cap.icount * sizeof(uint16_t), 4u, VGXM_MEM_CDRAM, cap.indices };
+        if (cap.can_memo && cap.merger.has_prim && cap.merger.vcount > 0u && cap.merger.icount > 0u) {
+            bool use_u32 = (cap.merger.vcount > 65535u);
+            VgcxPrimitive merged_prim = vgcx_dl_canonical_prim(cap.merger.prim_kind);
+            const void *ibo_src = cap.merger.indices32;
+            size_t ibo_bytes = (size_t)cap.merger.icount * sizeof(uint32_t);
+            if (!use_u32) {
+                /* Pack u32 indices to u16 in-place (shrinks buffer by 2x) */
+                uint16_t *i16 = (uint16_t *)cap.merger.indices32;
+                for (uint32_t i = 0; i < cap.merger.icount; ++i) {
+                    i16[i] = (uint16_t)cap.merger.indices32[i];
+                }
+                ibo_bytes = (size_t)cap.merger.icount * sizeof(uint16_t);
+            }
+            VgxmBufferDesc vbd = { (size_t)cap.merger.vcount * sizeof(VgcxGpuVertex), 16u, VGXM_MEM_CDRAM, cap.merger.verts };
+            VgxmBufferDesc ibd = { ibo_bytes, 4u, VGXM_MEM_CDRAM, ibo_src };
             VgxmBuffer *vbo = vgxm_buffer_create(&vbd);
+            if (!vbo) { vbd.domain = VGXM_MEM_LPDDR; vbo = vgxm_buffer_create(&vbd); }
             VgxmBuffer *ibo = vgxm_buffer_create(&ibd);
+            if (!ibo) { ibd.domain = VGXM_MEM_LPDDR; ibo = vgxm_buffer_create(&ibd); }
+
             if (vbo && ibo) {
                 VgcxDlCacheEntry *slot = &g_vgcx.dl_cache[evict_idx];
                 if (slot->in_use) {
@@ -1800,20 +1970,34 @@ void vgcx_call_display_list(const void *list, uint32_t nbytes) {
                 slot->dl_size         = nbytes;
                 slot->layout_hash     = lhash;
                 slot->last_used_frame = g_vgcx.frame_counter;
-                slot->prim            = cap.prim;
-                slot->vert_count      = cap.vcount;
-                slot->index_count     = cap.icount;
+                slot->prim            = merged_prim;
+                slot->vert_count      = cap.merger.vcount;
+                slot->index_count     = cap.merger.icount;
                 slot->multi_mtx       = false;
+                slot->idx_u32         = use_u32;
                 slot->vbo             = vbo;
                 slot->ibo             = ibo;
                 slot->in_use          = true;
+                issue_gpu_draw(merged_prim, vgxm_buffer_ptr(vbo), cap.merger.vcount,
+                               vgxm_buffer_ptr(ibo), cap.merger.icount, false,
+                               cap.has_mtx ? cap.active_mtx : g_vgcx.cur_mtx, use_u32);
             } else {
                 if (vbo) vgxm_buffer_destroy(vbo);
                 if (ibo) vgxm_buffer_destroy(ibo);
+                /* Restore u32 or submit directly via transient so the first frame still renders */
+                size_t vbytes = (size_t)cap.merger.vcount * sizeof(VgcxGpuVertex);
+                VgcxGpuVertex *tv = (VgcxGpuVertex *)vgxm_alloc_transient(vbytes, 16u);
+                void          *ti = vgxm_alloc_transient(ibo_bytes, 4u);
+                if (tv && ti) {
+                    memcpy(tv, cap.merger.verts, vbytes);
+                    memcpy(ti, ibo_src, ibo_bytes);
+                    issue_gpu_draw(merged_prim, tv, cap.merger.vcount, ti, cap.merger.icount,
+                                   false, cap.has_mtx ? cap.active_mtx : g_vgcx.cur_mtx, use_u32);
+                }
             }
         }
-        free(cap.verts);
-        free(cap.indices);
+        vgcx_dl_merger_free(&cap.merger);
+        free(cap.tmp_verts);
         return;
     }
 

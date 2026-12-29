@@ -585,6 +585,107 @@ VgcxResult vgcx_tex_untile_c8_p8(const void *c8_src, uint32_t width, uint32_t he
     return VGCX_OK;
 }
 
+VgcxResult vgcx_tex_untile_rgb565(const void *src_data, uint32_t width, uint32_t height,
+                                  uint16_t *out_rgb565) {
+    if (!src_data || !out_rgb565 || width == 0u || height == 0u) {
+        return VGCX_ERR_INVALID_ARG;
+    }
+    const uint8_t *src = (const uint8_t *)src_data;
+    for (uint32_t by = 0; by < height; by += 4u) {
+        for (uint32_t bx = 0; bx < width; bx += 4u) {
+            for (uint32_t py = 0; py < 4u; ++py) {
+                uint32_t y = by + py;
+                uint16_t *dst_row = (y < height) ? (out_rgb565 + (size_t)y * width + bx) : NULL;
+                for (uint32_t px = 0; px < 4u; ++px) {
+                    uint16_t raw = read_be16(src);
+                    src += 2u;
+                    if (dst_row && bx + px < width) {
+                        dst_row[px] = raw;
+                    }
+                }
+            }
+        }
+    }
+    return VGCX_OK;
+}
+
+VgcxResult vgcx_tex_untile_ia8_l8a8(const void *src_data, uint32_t width, uint32_t height,
+                                    uint8_t *out_l8a8) {
+    if (!src_data || !out_l8a8 || width == 0u || height == 0u) {
+        return VGCX_ERR_INVALID_ARG;
+    }
+    /* GC IA8 stores [A, I] per pixel, which matches SceGxm SCE_GXM_TEXTURE_FORMAT_L8A8
+     * (U8U8_RGGG: byte 0 = R -> alpha, byte 1 = G -> RGB luminance) with zero byte swap. */
+    const uint8_t *src = (const uint8_t *)src_data;
+    for (uint32_t by = 0; by < height; by += 4u) {
+        for (uint32_t bx = 0; bx < width; bx += 4u) {
+            for (uint32_t py = 0; py < 4u; ++py) {
+                uint32_t y = by + py;
+                if (y < height) {
+                    uint32_t copy_w = (bx + 4u <= width) ? 4u : (width - bx);
+                    memcpy(out_l8a8 + ((size_t)y * width + bx) * 2u, src, (size_t)copy_w * 2u);
+                }
+                src += 8u;
+            }
+        }
+    }
+    return VGCX_OK;
+}
+
+VgcxResult vgcx_tex_untile_ia4_l8a8(const void *src_data, uint32_t width, uint32_t height,
+                                    uint8_t *out_l8a8) {
+    if (!src_data || !out_l8a8 || width == 0u || height == 0u) {
+        return VGCX_ERR_INVALID_ARG;
+    }
+    const uint8_t *src = (const uint8_t *)src_data;
+    for (uint32_t by = 0; by < height; by += 4u) {
+        for (uint32_t bx = 0; bx < width; bx += 8u) {
+            for (uint32_t py = 0; py < 4u; ++py) {
+                uint32_t y = by + py;
+                uint8_t *dst_row = (y < height) ? (out_l8a8 + ((size_t)y * width + bx) * 2u) : NULL;
+                for (uint32_t px = 0; px < 8u; ++px) {
+                    uint8_t b = *src++;
+                    if (dst_row && bx + px < width) {
+                        dst_row[px * 2u + 0u] = expand4((uint8_t)(b >> 4));   /* A -> byte 0 */
+                        dst_row[px * 2u + 1u] = expand4((uint8_t)(b & 0x0Fu)); /* I -> byte 1 */
+                    }
+                }
+            }
+        }
+    }
+    return VGCX_OK;
+}
+
+VgcxResult vgcx_tex_untile_i8_u8(const void *src_data, uint32_t width, uint32_t height,
+                                 uint8_t *out_u8) {
+    return vgcx_tex_untile_c8_p8(src_data, width, height, out_u8);
+}
+
+VgcxResult vgcx_tex_untile_i4_u8(const void *src_data, uint32_t width, uint32_t height,
+                                 uint8_t *out_u8) {
+    if (!src_data || !out_u8 || width == 0u || height == 0u) {
+        return VGCX_ERR_INVALID_ARG;
+    }
+    const uint8_t *src = (const uint8_t *)src_data;
+    for (uint32_t by = 0; by < height; by += 8u) {
+        for (uint32_t bx = 0; bx < width; bx += 8u) {
+            for (uint32_t py = 0; py < 8u; ++py) {
+                uint32_t y = by + py;
+                uint8_t *dst_row = (y < height) ? (out_u8 + (size_t)y * width) : NULL;
+                for (uint32_t px = 0; px < 8u; px += 2u) {
+                    uint8_t b = *src++;
+                    if (dst_row) {
+                        uint32_t x = bx + px;
+                        if (x < width)      dst_row[x]      = expand4((uint8_t)(b >> 4));
+                        if (x + 1u < width) dst_row[x + 1u] = expand4((uint8_t)(b & 0x0Fu));
+                    }
+                }
+            }
+        }
+    }
+    return VGCX_OK;
+}
+
 uint64_t vgcx_tex_hash_bytes(const void *data, size_t bytes) {
     uint64_t h = 0xCBF29CE484222325ull;
     if (!data || bytes == 0u) return h;

@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "vgcx_internal.h"
 #include <vitagcx/vitagcx_dl.h>
 #include <assert.h>
 #include <math.h>
@@ -120,10 +121,68 @@ static void test_dl_parse_indexed_and_fixed(void) {
     assert(fabsf(cap.verts[2].uv[0][1] - 0.5f) < 1e-5f);
 }
 
+static void merge_cb(VgcxPrimitive prim, const VgcxVertex *verts, uint32_t vcount,
+                     const uint16_t *indices, uint32_t icount, void *ud) {
+    VgcxDlMerger *m = (VgcxDlMerger *)ud;
+    VgcxGpuVertex gv[16];
+    assert(vcount <= 16u);
+    for (uint32_t i = 0; i < vcount; ++i) {
+        memset(&gv[i], 0, sizeof(gv[i]));
+        memcpy(gv[i].pos, verts[i].pos, sizeof(gv[i].pos));
+        memcpy(gv[i].col0, verts[i].col0, 4u);
+    }
+    bool ok = vgcx_dl_merger_append(m, prim, gv, vcount, indices, icount);
+    assert(ok);
+}
+
+static void test_multi_prim_dl_merging(void) {
+    /* Position array: 8 vertices in S16 frac=0 (big-endian) */
+    uint8_t pos_arr[8 * 6];
+    memset(pos_arr, 0, sizeof(pos_arr));
+    for (int i = 0; i < 8; ++i) {
+        pos_arr[i * 6 + 1] = (uint8_t)i; /* x = i */
+    }
+    VgcxVertexLayout layout;
+    memset(&layout, 0, sizeof(layout));
+    layout.vcd[VGCX_VA_POS]    = VGCX_INDEX8;
+    layout.vat[0][VGCX_VA_POS] = (VgcxVatAttr){ VGCX_POS_XYZ, VGCX_S16, 0u };
+    layout.arrays[VGCX_VA_POS]  = pos_arr;
+    layout.strides[VGCX_VA_POS] = 6u;
+
+    /* Display list containing 3 different triangle-compatible primitives:
+     * 1) TRIANGLESTRIP (0x98), 4 verts -> 6 indices
+     * 2) TRIANGLEFAN   (0xA0), 4 verts -> 6 indices
+     * 3) QUADS         (0x80), 4 verts -> 6 indices */
+    uint8_t dl[] = {
+        0x98, 0x00, 0x04,  0, 1, 2, 3,
+        0xA0, 0x00, 0x04,  4, 5, 6, 7,
+        0x80, 0x00, 0x04,  0, 2, 4, 6
+    };
+
+    VgcxDlMerger m;
+    vgcx_dl_merger_init(&m);
+    assert(vgcx_dl_parse(dl, sizeof(dl), &layout, merge_cb, &m) == VGCX_OK);
+    assert(m.prim_count == 3u);
+    assert(m.prim_kind == 0u);
+    assert(vgcx_dl_canonical_prim(m.prim_kind) == VGCX_TRIANGLES);
+    assert(m.vcount == 12u);
+    assert(m.icount == 18u);
+    /* Second primitive indices must be rebased by +4, third by +8 */
+    assert(m.indices32[6] == 4u && m.indices32[7] == 5u && m.indices32[8] == 6u);
+    assert(m.indices32[12] == 8u && m.indices32[17] == 11u);
+    /* Appending an incompatible prim kind (LINES) must return false cleanly */
+    VgcxGpuVertex dummy_v[2];
+    uint16_t dummy_i[2] = { 0u, 1u };
+    memset(dummy_v, 0, sizeof(dummy_v));
+    assert(!vgcx_dl_merger_append(&m, VGCX_LINES, dummy_v, 2u, dummy_i, 2u));
+    vgcx_dl_merger_free(&m);
+}
+
 int main(void) {
     test_colors();
     test_triangulation();
     test_dl_parse_indexed_and_fixed();
-    printf("[PASS] test_vgcx_dl (colors, triangulation, big-endian GX display lists)\n");
+    test_multi_prim_dl_merging();
+    printf("[PASS] test_vgcx_dl (colors, triangulation, big-endian GX display lists, multi-prim DL merging)\n");
     return 0;
 }
