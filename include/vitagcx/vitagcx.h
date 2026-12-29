@@ -285,6 +285,75 @@ void vgcx_submit_gpu_indexed_u32(VgcxPrimitive prim, const VgcxGpuVertex *gpu_vb
                                  uint8_t active_mtx, bool cpu_transformed);
 
 /* =========================================================================
+ * Deferred Hardware Command Lists (VgxmCmdList / SceGxmCommandList)
+ * ========================================================================= */
+
+/** Opaque handle representing the active VitaGCX context (optional; NULL uses default). */
+typedef struct VgcxCtx VgcxCtx;
+
+/** Reusable hardware deferred command list backed by a VitaGXM VgxmDeferredCtx. */
+typedef struct VgcxCmdList VgcxCmdList;
+
+/** Return the active global VitaGCX context handle (NULL if vgcx_init() has not been called). */
+VgcxCtx *vgcx_get_ctx(void);
+
+/**
+ * Create a reusable deferred hardware command list.
+ * `ctx` may be NULL to bind to the active global VitaGCX context.
+ * `cmd_ring_bytes` configures the VDM/vertex/fragment ring budget (0 = balanced defaults).
+ * `transient_bytes` configures per-list transient scratch memory (0 = compact default).
+ */
+VgcxCmdList *vgcx_cmdlist_create(VgcxCtx *ctx, size_t cmd_ring_bytes, size_t transient_bytes);
+
+/** Destroy a command list and release its underlying deferred context. */
+void vgcx_cmdlist_destroy(VgcxCmdList *cl);
+
+/**
+ * Begin a deferred recording session on `cl`.
+ * May be called ahead of time (outside vgcx_begin_frame) or on a worker thread for static batches.
+ * Captures the active viewport/scissor into the deferred context and resets recorded draw counts.
+ */
+VgcxResult vgcx_cmdlist_begin_record(VgcxCmdList *cl);
+
+/**
+ * Record a prebuilt GPU-mapped indexed draw (16-bit indices) into `cl` using the current
+ * VitaGCX pipeline/material/uniform state. Matches `vgcx_submit_gpu_indexed()` semantics.
+ */
+VgcxResult vgcx_cmdlist_submit_indexed(VgcxCmdList *cl, VgcxPrimitive prim,
+                                       const VgcxGpuVertex *gpu_vbo, uint32_t vert_count,
+                                       const uint16_t *gpu_ibo, uint32_t index_count,
+                                       uint8_t active_mtx, bool cpu_transformed);
+
+/**
+ * Record a prebuilt GPU-mapped indexed draw (32-bit indices) into `cl` using the current
+ * VitaGCX pipeline/material/uniform state. Matches `vgcx_submit_gpu_indexed_u32()` semantics.
+ */
+VgcxResult vgcx_cmdlist_submit_indexed_u32(VgcxCmdList *cl, VgcxPrimitive prim,
+                                           const VgcxGpuVertex *gpu_vbo, uint32_t vert_count,
+                                           const uint32_t *gpu_ibo, uint32_t index_count,
+                                           uint8_t active_mtx, bool cpu_transformed);
+
+/** Finalize recording into a reusable hardware command list. */
+VgcxResult vgcx_cmdlist_end_record(VgcxCmdList *cl);
+
+/** Reset a command list to empty/invalid without destroying its backing deferred context. */
+void vgcx_cmdlist_reset(VgcxCmdList *cl);
+
+/**
+ * Replay a finalized command list inside an active VitaGCX frame / VitaGXM render pass via
+ * a single hardware `vgxm_cmdlist_execute()` call, then invalidate and synchronize hardware
+ * state shadow caches so surrounding immediate draws remain 100% consistent.
+ * `ctx` may be NULL to use the active global VitaGCX context.
+ */
+VgcxResult vgcx_cmdlist_execute(VgcxCtx *ctx, const VgcxCmdList *cl);
+
+/** Return true if `cl` holds a finalized, executable command list. */
+bool vgcx_cmdlist_is_valid(const VgcxCmdList *cl);
+
+/** Return the number of GPU draws recorded in `cl`. */
+uint32_t vgcx_cmdlist_draw_count(const VgcxCmdList *cl);
+
+/* =========================================================================
  * Pure State Helpers (Also Host-Testable)
  * ========================================================================= */
 

@@ -34,6 +34,7 @@ add_library(VitaGCX STATIC
     src/vgcx_dl.c
     src/vgcx_shadergen.c
     src/vgcx_render.c
+    src/vgcx_cmdlist.c
 )
 add_library(VitaGCX::VitaGCX ALIAS VitaGCX)
 
@@ -109,11 +110,11 @@ install(FILES
 
 if(VITAGCX_HOST_ONLY AND VITAGCX_BUILD_TESTS)
     enable_testing()
-    foreach(t test_vgcx_dl test_vgcx_shadergen test_vgcx_state test_vgcx_tex)
+    foreach(t test_vgcx_dl test_vgcx_shadergen test_vgcx_state test_vgcx_tex test_vgcx_cmdlist)
         add_executable(${t} tests/${t}.c)
         target_link_libraries(${t} PRIVATE VitaGCX)
         target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        target_compile_options(${t} PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
+        target_compile_options(${t} PRIVATE -UNDEBUG -Wall -Wextra -Werror -Wno-unused-parameter)
         add_test(NAME ${t} COMMAND ${t})
     endforeach()
 endif()

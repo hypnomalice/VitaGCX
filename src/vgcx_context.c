@@ -27,6 +27,10 @@ void vgcx_get_stats(VgcxStats *out_stats) {
     *out_stats = g_vgcx.stats;
 }
 
+VgcxCtx *vgcx_get_ctx(void) {
+    return g_vgcx.initialized ? (VgcxCtx *)&g_vgcx : NULL;
+}
+
 #ifdef VITAGCX_HOST_ONLY
 
 VgcxResult vgcx_init(const VgcxDesc *desc) {
@@ -227,14 +231,15 @@ static void map_efb_rect(float rx, float ry, float rw, float rh,
     }
 }
 
-void vgcx_apply_viewport_and_scissor(void) {
-    if (!g_vgcx.initialized || !g_vgcx.in_frame) return;
-
+void vgcx_compute_viewport_and_scissor(float *out_vx, float *out_vy,
+                                       float *out_vw, float *out_vh,
+                                       float *out_near, float *out_far,
+                                       uint32_t *out_sx, uint32_t *out_sy,
+                                       uint32_t *out_sw, uint32_t *out_sh) {
     float vx, vy, vw, vh;
     map_efb_rect(g_vgcx.vp_x, g_vgcx.vp_y, g_vgcx.vp_w, g_vgcx.vp_h, &vx, &vy, &vw, &vh);
     if (vw < 1.0f) vw = 1.0f;
     if (vh < 1.0f) vh = 1.0f;
-    vgxm_set_viewport(vx, vy, vw, vh, g_vgcx.vp_near, g_vgcx.vp_far);
 
     uint32_t tw = VGXM_DISPLAY_WIDTH, th = VGXM_DISPLAY_HEIGHT;
     get_active_target_size(&tw, &th);
@@ -256,6 +261,34 @@ void vgcx_apply_viewport_and_scissor(void) {
     if (uy + uh > th) uh = th - uy;
     if (uw == 0u) uw = 1u;
     if (uh == 0u) uh = 1u;
+
+    if (out_vx)   *out_vx   = vx;
+    if (out_vy)   *out_vy   = vy;
+    if (out_vw)   *out_vw   = vw;
+    if (out_vh)   *out_vh   = vh;
+    if (out_near) *out_near = g_vgcx.vp_near;
+    if (out_far)  *out_far  = g_vgcx.vp_far;
+    if (out_sx)   *out_sx   = ux;
+    if (out_sy)   *out_sy   = uy;
+    if (out_sw)   *out_sw   = uw;
+    if (out_sh)   *out_sh   = uh;
+}
+
+void vgcx_invalidate_hw_state_cache(void) {
+    g_vgcx.last_bound_pipe = NULL;
+    g_vgcx.hw_state_valid  = false;
+    g_vgcx.last_bound_vbo  = NULL;
+    memset(g_vgcx.last_bound_tex, 0, sizeof(g_vgcx.last_bound_tex));
+}
+
+void vgcx_apply_viewport_and_scissor(void) {
+    if (!g_vgcx.initialized || !g_vgcx.in_frame) return;
+
+    float vx, vy, vw, vh, vnear, vfar;
+    uint32_t ux, uy, uw, uh;
+    vgcx_compute_viewport_and_scissor(&vx, &vy, &vw, &vh, &vnear, &vfar,
+                                      &ux, &uy, &uw, &uh);
+    vgxm_set_viewport(vx, vy, vw, vh, vnear, vfar);
     vgxm_set_scissor(ux, uy, uw, uh);
 }
 

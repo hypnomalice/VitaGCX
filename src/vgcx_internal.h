@@ -443,6 +443,16 @@ const VgxmTexture *vgcx_resolve_bound_texture(uint32_t map_idx);
 void      vgcx_tex_cache_invalidate_all(void);
 void      vgcx_dl_cache_invalidate_all(void);
 bool      vgcx_try_replay_cached_dl(const void *dl_data, uint32_t dl_size);
+void      vgcx_compute_viewport_and_scissor(float *out_vx, float *out_vy,
+                                            float *out_vw, float *out_vh,
+                                            float *out_near, float *out_far,
+                                            uint32_t *out_sx, uint32_t *out_sy,
+                                            uint32_t *out_sw, uint32_t *out_sh);
+void      vgcx_invalidate_hw_state_cache(void);
+bool      vgcx_render_record_gpu_draw(VgxmDeferredCtx *dctx, VgcxPrimitive prim,
+                                      const void *gpu_vbo, uint32_t vert_count,
+                                      const void *gpu_ibo, uint32_t index_count,
+                                      bool cpu_transformed, uint8_t active_mtx, bool idx_u32);
 #endif
 
 #ifdef __cplusplus

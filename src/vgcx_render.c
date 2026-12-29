@@ -920,7 +920,7 @@ static inline void write_u_f32(void *buf, VgxmUniform u, const float *vals, uint
     }
 }
 
-static void upload_uniforms(const VgcxShaderProgram *prog, uint8_t tier_idx,
+static void upload_uniforms(VgxmDeferredCtx *dctx, const VgcxShaderProgram *prog, uint8_t tier_idx,
                             bool cpu_transformed, uint8_t active_mtx) {
     bool is_spec = (tier_idx == 4u);
     uint8_t cap_tier = is_spec ? 2u : tier_idx;
@@ -936,7 +936,7 @@ static void upload_uniforms(const VgcxShaderProgram *prog, uint8_t tier_idx,
     };
 
     /* ---- Vertex Uniforms ---- */
-    void *vbuf = vgxm_reserve_vertex_uniforms();
+    void *vbuf = dctx ? vgxm_dctx_reserve_vertex_uniforms(dctx) : vgxm_reserve_vertex_uniforms();
     if (vbuf) {
         uint8_t ms = (active_mtx < VGCX_MAX_POS_MTX) ? active_mtx : g_vgcx.cur_mtx;
         if (prog->u_mvp.param) {
@@ -1178,7 +1178,7 @@ static void upload_uniforms(const VgcxShaderProgram *prog, uint8_t tier_idx,
     /* ---- Fragment Uniforms ---- */
     if (!prog->has_frag_uniforms) return;
 
-    void *fbuf = vgxm_reserve_fragment_uniforms();
+    void *fbuf = dctx ? vgxm_dctx_reserve_fragment_uniforms(dctx) : vgxm_reserve_fragment_uniforms();
     if (fbuf) {
         if (tier_idx == 3u) {
             /* Z-Texture fragment shader */
@@ -1544,15 +1544,16 @@ static VgcxSpecShaderEntry *resolve_spec_shader(bool is_vert, uint64_t hash,
     return NULL;
 }
 
-static void issue_gpu_draw(VgcxPrimitive prim, const void *gpu_vbo, uint32_t vert_count,
-                           const void *gpu_ibo, uint32_t index_count,
-                           bool cpu_transformed, uint8_t active_mtx, bool idx_u32) {
-    if (!g_vgcx.initialized || !g_vgcx.in_frame || !gpu_vbo ||
-        (gpu_ibo ? (index_count == 0u) : (vert_count == 0u))) return;
+static bool issue_gpu_draw_target(VgxmDeferredCtx *dctx, VgcxPrimitive prim,
+                                  const void *gpu_vbo, uint32_t vert_count,
+                                  const void *gpu_ibo, uint32_t index_count,
+                                  bool cpu_transformed, uint8_t active_mtx, bool idx_u32) {
+    if (!g_vgcx.initialized || (!dctx && !g_vgcx.in_frame) || !gpu_vbo ||
+        (gpu_ibo ? (index_count == 0u) : (vert_count == 0u))) return false;
 
     if (g_vgcx.cull_mode == VGCX_CULL_ALL) {
-        g_vgcx.stats.draws_culled_cpu++;
-        return;
+        if (!dctx) g_vgcx.stats.draws_culled_cpu++;
+        return false;
     }
 
     if (g_vgcx.shader_state_dirty || !g_vgcx.cached_active_prog) {
@@ -1660,11 +1661,70 @@ static void issue_gpu_draw(VgcxPrimitive prim, const void *gpu_vbo, uint32_t ver
         pkey.fhash      = g_vgcx.cached_fhash;
 
         pipe = get_or_create_pipeline(&pkey, active_prog);
-        if (!pipe) return;
+        if (!pipe) return false;
         g_vgcx.cached_pipe      = pipe;
         g_vgcx.cached_prim_kind = prim_kind;
         g_vgcx.cached_idx_u32   = u32_flag;
         g_vgcx.pipe_state_dirty = false;
+    }
+
+    uint32_t lw = (uint32_t)(g_vgcx.line_width / 6u);
+    if (lw < 1u) lw = 1u;
+
+    VgxmPrimitive gxm_prim = VGXM_PRIM_TRIANGLES;
+    if (!gpu_ibo) {
+        if (prim == VGCX_TRIANGLESTRIP)                        gxm_prim = VGXM_PRIM_TRIANGLE_STRIP;
+        else if (prim == VGCX_TRIANGLEFAN)                     gxm_prim = VGXM_PRIM_TRIANGLE_FAN;
+        else if (prim == VGCX_LINES || prim == VGCX_LINESTRIP) gxm_prim = VGXM_PRIM_LINES;
+        else if (prim == VGCX_POINTS)                          gxm_prim = VGXM_PRIM_POINTS;
+    } else {
+        if (prim == VGCX_LINES || prim == VGCX_LINESTRIP) gxm_prim = VGXM_PRIM_LINES;
+        else if (prim == VGCX_POINTS)                     gxm_prim = VGXM_PRIM_POINTS;
+    }
+
+    if (dctx) {
+        float vx, vy, vw, vh, vnear, vfar;
+        uint32_t ux, uy, uw, uh;
+        vgcx_compute_viewport_and_scissor(&vx, &vy, &vw, &vh, &vnear, &vfar,
+                                          &ux, &uy, &uw, &uh);
+        vgxm_dctx_set_viewport(dctx, vx, vy, vw, vh, vnear, vfar);
+        vgxm_dctx_set_scissor(dctx, ux, uy, uw, uh);
+        vgxm_dctx_bind_pipeline(dctx, pipe);
+        vgxm_dctx_set_cull(dctx, to_vgxm_cull(g_vgcx.cull_mode));
+        vgxm_dctx_set_depth_state(dctx, g_vgcx.z_enable, g_vgcx.z_update,
+                                  to_vgxm_depth_func(g_vgcx.z_func));
+        vgxm_dctx_set_line_width(dctx, lw);
+
+        if (tier_idx == 4u) {
+            uint8_t mask = g_vgcx.cached_spec_tex_mask;
+            for (uint32_t u = 0; mask != 0u; ++u, mask >>= 1u) {
+                if (mask & 1u) {
+                    const VgxmTexture *t = NULL;
+                    if (g_vgcx.bound_tex[u].valid) {
+                        uint32_t eid = g_vgcx.bound_tex[u].obj.external_id;
+                        if (eid > 0u && eid <= VGCX_MAX_EXTERNAL_TEX) t = g_vgcx.external_tex[eid - 1u];
+                    }
+                    if (!t) t = vgcx_resolve_bound_texture(u);
+                    vgxm_dctx_bind_texture(dctx, u, t);
+                }
+            }
+        } else {
+            uint32_t num_units = (tier_idx == 3u) ? 1u : (tier_idx == 0u ? 2u : 4u);
+            for (uint32_t u = 0; u < num_units; ++u) {
+                const VgxmTexture *t = vgcx_resolve_bound_texture(u);
+                vgxm_dctx_bind_texture(dctx, u, t);
+            }
+        }
+
+        upload_uniforms(dctx, active_prog, tier_idx, cpu_transformed, active_mtx);
+        vgxm_dctx_bind_vertex_stream(dctx, 0u, gpu_vbo);
+        if (!gpu_ibo) {
+            vgxm_dctx_draw(dctx, gxm_prim, 0u, vert_count);
+        } else {
+            vgxm_dctx_draw_indexed(dctx, gxm_prim, idx_u32 ? VGXM_INDEX_U32 : VGXM_INDEX_U16,
+                                   gpu_ibo, index_count);
+        }
+        return true;
     }
 
     if (pipe != g_vgcx.last_bound_pipe) {
@@ -1685,8 +1745,6 @@ static void issue_gpu_draw(VgcxPrimitive prim, const void *gpu_vbo, uint32_t ver
         g_vgcx.last_z_func   = g_vgcx.z_func;
     }
 
-    uint32_t lw = (uint32_t)(g_vgcx.line_width / 6u);
-    if (lw < 1u) lw = 1u;
     if (!g_vgcx.hw_state_valid || g_vgcx.last_line_width != lw) {
         vgxm_set_line_width(lw);
         g_vgcx.last_line_width = lw;
@@ -1719,23 +1777,16 @@ static void issue_gpu_draw(VgcxPrimitive prim, const void *gpu_vbo, uint32_t ver
         }
     }
 
-    upload_uniforms(active_prog, tier_idx, cpu_transformed, active_mtx);
+    upload_uniforms(NULL, active_prog, tier_idx, cpu_transformed, active_mtx);
     if (!g_vgcx.hw_state_valid || g_vgcx.last_bound_vbo != gpu_vbo) {
         vgxm_bind_vertex_stream(0u, gpu_vbo);
         g_vgcx.last_bound_vbo = gpu_vbo;
     }
     g_vgcx.hw_state_valid = true;
 
-    VgxmPrimitive gxm_prim = VGXM_PRIM_TRIANGLES;
     if (!gpu_ibo) {
-        if (prim == VGCX_TRIANGLESTRIP)                      gxm_prim = VGXM_PRIM_TRIANGLE_STRIP;
-        else if (prim == VGCX_TRIANGLEFAN)                   gxm_prim = VGXM_PRIM_TRIANGLE_FAN;
-        else if (prim == VGCX_LINES || prim == VGCX_LINESTRIP) gxm_prim = VGXM_PRIM_LINES;
-        else if (prim == VGCX_POINTS)                        gxm_prim = VGXM_PRIM_POINTS;
         vgxm_draw(gxm_prim, 0u, vert_count);
     } else {
-        if (prim == VGCX_LINES || prim == VGCX_LINESTRIP) gxm_prim = VGXM_PRIM_LINES;
-        else if (prim == VGCX_POINTS)                     gxm_prim = VGXM_PRIM_POINTS;
         vgxm_draw_indexed(gxm_prim, idx_u32 ? VGXM_INDEX_U32 : VGXM_INDEX_U16, gpu_ibo, index_count);
     }
 
@@ -1753,6 +1804,23 @@ static void issue_gpu_draw(VgcxPrimitive prim, const void *gpu_vbo, uint32_t ver
     } else if (gxm_prim == VGXM_PRIM_TRIANGLES) {
         g_vgcx.stats.triangles_submitted += index_count / 3u;
     }
+    return true;
+}
+
+static void issue_gpu_draw(VgcxPrimitive prim, const void *gpu_vbo, uint32_t vert_count,
+                           const void *gpu_ibo, uint32_t index_count,
+                           bool cpu_transformed, uint8_t active_mtx, bool idx_u32) {
+    (void)issue_gpu_draw_target(NULL, prim, gpu_vbo, vert_count, gpu_ibo, index_count,
+                                cpu_transformed, active_mtx, idx_u32);
+}
+
+bool vgcx_render_record_gpu_draw(VgxmDeferredCtx *dctx, VgcxPrimitive prim,
+                                 const void *gpu_vbo, uint32_t vert_count,
+                                 const void *gpu_ibo, uint32_t index_count,
+                                 bool cpu_transformed, uint8_t active_mtx, bool idx_u32) {
+    if (!dctx) return false;
+    return issue_gpu_draw_target(dctx, prim, gpu_vbo, vert_count, gpu_ibo, index_count,
+                                 cpu_transformed, active_mtx, idx_u32);
 }
 
 void vgcx_submit_gpu_indexed(VgcxPrimitive prim, const VgcxGpuVertex *gpu_vbo, uint32_t vert_count,
