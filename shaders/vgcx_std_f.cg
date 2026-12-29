@@ -69,6 +69,8 @@ float4 main(
     float4 r1 = u_tev_reg_init[1];
     float4 r2 = u_tev_reg_init[2];
     float4 r3 = u_tev_reg_init[3];
+    float last_creg = 0.0f;
+    float last_areg = 0.0f;
 
     for (int s = 0; s < 4; ++s) {
         if ((float)s >= u_tev_meta.x) break;
@@ -114,9 +116,13 @@ float4 main(
         else if (areg < 1.5f) r1.a = ar;
         else if (areg < 2.5f) r2.a = ar;
         else r3.a = ar;
+        last_creg = creg;
+        last_areg = areg;
     }
 
-    float4 out_col = saturate(r0);
+    float3 out_rgb = (last_creg < 0.5f) ? r0.rgb : ((last_creg < 1.5f) ? r1.rgb : ((last_creg < 2.5f) ? r2.rgb : r3.rgb));
+    float  out_a   = (last_areg < 0.5f) ? r0.a   : ((last_areg < 1.5f) ? r1.a   : ((last_areg < 2.5f) ? r2.a   : r3.a));
+    float4 out_col = saturate(float4(out_rgb, out_a));
 
     if (u_fog_color.a >= -0.5f) {
         bool p0 = eval_cmp(u_alpha_cfg.x, out_col.a, u_alpha_cfg.y);

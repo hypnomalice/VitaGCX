@@ -19,6 +19,15 @@ extern "C" {
 #define VGCX_SPEC_CACHE_CAP      256u
 #define VGCX_SPEC_DUMP_SEEN_CAP  256u
 
+#define VGCX_UDIRTY_LIGHTS       (1u << 0)
+#define VGCX_UDIRTY_TEXGEN       (1u << 1)
+#define VGCX_UDIRTY_TEXMTX       (1u << 2)
+#define VGCX_UDIRTY_POSTMTX      (1u << 3)
+#define VGCX_UDIRTY_KCOL         (1u << 4)
+#define VGCX_UDIRTY_ALPHA        (1u << 5)
+#define VGCX_UDIRTY_FOG          (1u << 6)
+#define VGCX_UDIRTY_ALL          0x7Fu
+
 typedef struct {
     bool         enable;
     VgcxColorSrc  amb_src;
@@ -135,7 +144,8 @@ typedef struct {
     VgcxShaderProgram uniforms;   /* Only relevant stage uniforms populated */
     uint8_t          tex_mask;    /* Fragment only: bitmask of TEXUNIT0..3 actually sampled */
     bool             in_use;
-    bool             miss_cached;/* True = tried bank/runtime and missed (avoid repeated lookups) */
+    bool             owned;       /* True = owned by VitaGCX (destroy on unload); false = borrowed via lookup cb */
+    bool             miss_cached; /* True = tried bank/runtime and missed (avoid repeated lookups) */
 } VgcxSpecShaderEntry;
 
 typedef struct {
@@ -151,6 +161,7 @@ typedef struct {
     uint64_t    content_hash;
     uint64_t    tlut_hash;
     uint64_t    last_used_frame;
+    uint32_t    inval_gen;
     VgxmTexture *tex;
     bool        in_use;
 } VgcxTexCacheEntry;
@@ -223,6 +234,7 @@ typedef struct {
 
     /* TexCoord generation */
     uint8_t           num_tex_gens;
+    uint8_t           texgen_pos_mtx_mask;
     VgcxTexGenState    texgen[VGCX_MAX_TEX_COORDS];
     float             texgen_inv_s[VGCX_MAX_TEX_COORDS];
     float             texgen_inv_t[VGCX_MAX_TEX_COORDS];
@@ -291,6 +303,7 @@ typedef struct {
     uint32_t          imm_count;
     VgcxVertex         imm_cur;
     bool              imm_cur_started;
+    bool              imm_cur_has_pos;
     uint8_t           imm_clr_cursor;
     uint8_t           imm_tex_cursor;
 
@@ -325,6 +338,11 @@ typedef struct {
 
     VgcxTexCacheEntry *tex_cache;
     uint32_t          tex_cap;
+    int32_t          *tex_hash_tab;
+    uint32_t          tex_hash_mask;
+    uint32_t          tex_inval_gen;
+    uint8_t          *tex_scratch;
+    size_t            tex_scratch_cap;
 
     VgcxDlCacheEntry  *dl_cache;
     uint32_t          dl_cap;
@@ -332,12 +350,14 @@ typedef struct {
     const VgxmTexture *external_tex[VGCX_MAX_EXTERNAL_TEX];
     VgcxSubtargetEntry  subtargets[VGCX_MAX_SUBTARGETS];
     int32_t            active_subtarget; /* -1 = main pass */
+    bool               subtarget_paused_main_pass;
 
     /* Fast draw-time state caches (avoid redundant shadergen key capture, hashing, and pipe lookups) */
     bool                shader_state_dirty;
     bool                pipe_state_dirty;
     uint8_t             cached_tier;
     uint8_t             cached_spec_tex_mask;
+    uint8_t             cached_spec_num_tgens;
     uint8_t             cached_prim_kind;
     uint8_t             cached_idx_u32;
     uint64_t            cached_vhash;
@@ -346,10 +366,35 @@ typedef struct {
     const VgcxShaderProgram *cached_active_prog;
     VgxmPipeline       *cached_pipe;
     VgxmPipeline       *last_bound_pipe;
+    /* Per-pass GXM hardware state shadow cache */
+    bool                hw_state_valid;
+    VgcxCullMode        last_cull;
+    bool                last_z_enable;
+    bool                last_z_update;
+    VgcxCompare         last_z_func;
+    uint32_t            last_line_width;
+    const VgxmTexture  *last_bound_tex[VGCX_MAX_TEX_MAPS];
+    const void         *last_bound_vbo;
+    /* Dirty-cached pre-packed uniform arrays for specialized shaders */
+    uint32_t            u_dirty;
+    uint32_t            u_light_cnt;
+    float               u_lpos[32];
+    float               u_ldir[32];
+    float               u_lattn[32];
+    float               u_lattn2[32];
+    float               u_tgcfg[16];
+    float               u_tmtx[48];
+    float               u_pmtx[48];
+    float               u_kcol[32];
+    float               u_acfg[4];
+    float               u_fparams[4];
+    float               u_fcol[4];
     /* O(1) open-addressing hash indices (-1 = empty) */
     int16_t             spec_vhash_tab[512];
     int16_t             spec_fhash_tab[512];
     int16_t             pipe_hash_tab[1024];
+    /* Off-stack scratch buffer for specialized Cg generation (avoids 8 KiB on 64 KiB Vita thread stack) */
+    char                spec_cg_buf[8192];
 #endif
 } VgcxState;
 

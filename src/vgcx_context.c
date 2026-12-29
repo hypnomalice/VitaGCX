@@ -293,6 +293,9 @@ VgcxResult vgcx_begin_frame(bool manage_pass, const VgcxColor *clear_color, floa
 
     g_vgcx.in_frame = true;
     g_vgcx.last_bound_pipe = NULL;
+    g_vgcx.hw_state_valid  = false;
+    g_vgcx.last_bound_vbo  = NULL;
+    memset(g_vgcx.last_bound_tex, 0, sizeof(g_vgcx.last_bound_tex));
     vgcx_apply_viewport_and_scissor();
     return VGCX_OK;
 }
@@ -328,6 +331,9 @@ void vgcx_clear_efb(bool clear_color, bool clear_depth) {
     clr.depth       = (float)g_vgcx.clear_z / 16777215.0f;
     vgxm_clear(&clr);
     g_vgcx.last_bound_pipe = NULL;
+    g_vgcx.hw_state_valid  = false;
+    g_vgcx.last_bound_vbo  = NULL;
+    memset(g_vgcx.last_bound_tex, 0, sizeof(g_vgcx.last_bound_tex));
 }
 
 uint32_t vgcx_register_external_texture(const VgxmTexture *tex) {
@@ -393,6 +399,15 @@ VgcxResult vgcx_begin_subtarget(void *dest_key, uint16_t width, uint16_t height,
     int32_t slot = find_or_create_subtarget(dest_key, width, height);
     if (slot < 0) return VGCX_ERR_OUT_OF_MEMORY;
 
+    /* Pause an active managed main pass so VitaGXM never sees nested passes */
+    bool paused_main = false;
+    if (g_vgcx.managed_pass && g_vgcx.in_frame) {
+        if (vgxm_end_pass() != VGXM_OK) {
+            return VGCX_ERR_VGXM;
+        }
+        paused_main = true;
+    }
+
     VgxmClear clr;
     memset(&clr, 0, sizeof(clr));
     clr.clear_color = clear_color;
@@ -405,11 +420,18 @@ VgcxResult vgcx_begin_subtarget(void *dest_key, uint16_t width, uint16_t height,
 
     if (vgxm_begin_pass(g_vgcx.subtargets[slot].target,
                         (clear_color || clear_depth) ? &clr : NULL) != VGXM_OK) {
+        if (paused_main) {
+            vgxm_begin_pass(NULL, NULL);
+        }
         return VGCX_ERR_VGXM;
     }
+    g_vgcx.subtarget_paused_main_pass = paused_main;
     g_vgcx.active_subtarget = slot;
     g_vgcx.in_frame         = true;
     g_vgcx.last_bound_pipe  = NULL;
+    g_vgcx.hw_state_valid   = false;
+    g_vgcx.last_bound_vbo   = NULL;
+    memset(g_vgcx.last_bound_tex, 0, sizeof(g_vgcx.last_bound_tex));
     vgcx_apply_viewport_and_scissor();
     return VGCX_OK;
 }
@@ -417,9 +439,22 @@ VgcxResult vgcx_begin_subtarget(void *dest_key, uint16_t width, uint16_t height,
 VgcxResult vgcx_end_subtarget(void) {
     if (!g_vgcx.initialized || g_vgcx.active_subtarget < 0) return VGCX_ERR_INVALID_ARG;
     VgxmResult mr = vgxm_end_pass();
+    bool resume_main = g_vgcx.subtarget_paused_main_pass;
+    g_vgcx.subtarget_paused_main_pass = false;
     g_vgcx.active_subtarget = -1;
     g_vgcx.last_bound_pipe  = NULL;
+    g_vgcx.hw_state_valid   = false;
+    g_vgcx.last_bound_vbo   = NULL;
+    memset(g_vgcx.last_bound_tex, 0, sizeof(g_vgcx.last_bound_tex));
     g_vgcx.stats.efb_copies++;
+    if (resume_main) {
+        VgxmResult rr = vgxm_begin_pass(NULL, NULL);
+        if (rr == VGXM_OK) {
+            vgcx_apply_viewport_and_scissor();
+        } else if (mr == VGXM_OK) {
+            mr = rr;
+        }
+    }
     return (mr == VGXM_OK) ? VGCX_OK : VGCX_ERR_VGXM;
 }
 

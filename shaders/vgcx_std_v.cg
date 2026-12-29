@@ -27,7 +27,7 @@ static float2 gen_uv4(float4 cfg, float4 r0, float4 r1, float4 r2,
         float q = dot(r2, src);
         if (abs(q) > 1e-5f) { s /= q; t /= q; }
     }
-    return float2(s, t) * cfg.w;
+    return float2(s * cfg.z, t * cfg.w);
 }
 
 static float3 eval_light(float3 vpos, float3 vnrm, float4 lpos, float4 ldir,

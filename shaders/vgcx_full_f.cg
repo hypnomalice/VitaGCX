@@ -81,6 +81,8 @@ float4 main(
     float4 r1 = u_tev_reg_init[1];
     float4 r2 = u_tev_reg_init[2];
     float4 r3 = u_tev_reg_init[3];
+    float last_creg = 0.0f;
+    float last_areg = 0.0f;
 
     for (int s = 0; s < 8; ++s) {
         if ((float)s >= u_tev_meta.x) break;
@@ -115,10 +117,33 @@ float4 main(
         if (u_tev_cop[s].x > 7.5f) {
             float op = u_tev_cop[s].x;
             float3 cmp_pass = float3(0.0f, 0.0f, 0.0f);
-            if (op < 8.5f)       cmp_pass = (ca.r > cb.r) ? float3(1.0f, 1.0f, 1.0f) : float3(0.0f, 0.0f, 0.0f);
-            else if (op < 9.5f)  cmp_pass = (abs(ca.r - cb.r) < 0.002f) ? float3(1.0f, 1.0f, 1.0f) : float3(0.0f, 0.0f, 0.0f);
-            else if (op < 14.5f) cmp_pass = step(cb, ca);
-            else                 cmp_pass = step(abs(ca - cb), float3(0.002f, 0.002f, 0.002f));
+            if (op < 8.5f) {
+                cmp_pass = (ca.r > cb.r) ? float3(1.0f, 1.0f, 1.0f) : float3(0.0f, 0.0f, 0.0f);
+            } else if (op < 9.5f) {
+                cmp_pass = (abs(ca.r - cb.r) < 0.002f) ? float3(1.0f, 1.0f, 1.0f) : float3(0.0f, 0.0f, 0.0f);
+            } else if (op < 10.5f) {
+                float ga = ca.g * 256.0f + ca.r;
+                float gb = cb.g * 256.0f + cb.r;
+                cmp_pass = (ga > gb) ? float3(1.0f, 1.0f, 1.0f) : float3(0.0f, 0.0f, 0.0f);
+            } else if (op < 11.5f) {
+                float ga = ca.g * 256.0f + ca.r;
+                float gb = cb.g * 256.0f + cb.r;
+                cmp_pass = (abs(ga - gb) < 0.002f) ? float3(1.0f, 1.0f, 1.0f) : float3(0.0f, 0.0f, 0.0f);
+            } else if (op < 12.5f) {
+                float ba = ca.b * 65536.0f + ca.g * 256.0f + ca.r;
+                float bb = cb.b * 65536.0f + cb.g * 256.0f + cb.r;
+                cmp_pass = (ba > bb) ? float3(1.0f, 1.0f, 1.0f) : float3(0.0f, 0.0f, 0.0f);
+            } else if (op < 13.5f) {
+                float ba = ca.b * 65536.0f + ca.g * 256.0f + ca.r;
+                float bb = cb.b * 65536.0f + cb.g * 256.0f + cb.r;
+                cmp_pass = (abs(ba - bb) < 0.002f) ? float3(1.0f, 1.0f, 1.0f) : float3(0.0f, 0.0f, 0.0f);
+            } else if (op < 14.5f) {
+                cmp_pass = float3((ca.r > cb.r) ? 1.0f : 0.0f,
+                                  (ca.g > cb.g) ? 1.0f : 0.0f,
+                                  (ca.b > cb.b) ? 1.0f : 0.0f);
+            } else {
+                cmp_pass = step(abs(ca - cb), float3(0.002f, 0.002f, 0.002f));
+            }
             cr = cd + cc * cmp_pass;
         } else {
             cr = (cd + u_tev_cop[s].x * lerp(ca, cb, cc) + u_tev_cop[s].y) * u_tev_cop[s].z;
@@ -152,9 +177,13 @@ float4 main(
         else if (areg < 1.5f) r1.a = ar;
         else if (areg < 2.5f) r2.a = ar;
         else r3.a = ar;
+        last_creg = creg;
+        last_areg = areg;
     }
 
-    float4 out_col = saturate(r0);
+    float3 out_rgb = (last_creg < 0.5f) ? r0.rgb : ((last_creg < 1.5f) ? r1.rgb : ((last_creg < 2.5f) ? r2.rgb : r3.rgb));
+    float  out_a   = (last_areg < 0.5f) ? r0.a   : ((last_areg < 1.5f) ? r1.a   : ((last_areg < 2.5f) ? r2.a   : r3.a));
+    float4 out_col = saturate(float4(out_rgb, out_a));
 
     if (u_fog_color.a >= -0.5f) {
         bool p0 = eval_cmp(u_alpha_cfg.x, out_col.a, u_alpha_cfg.y);

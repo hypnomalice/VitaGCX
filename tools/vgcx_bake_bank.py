@@ -8,13 +8,30 @@ into a single ready-to-ship `.gxb` binary shader bank for `vgcx_shadergen_load_b
 """
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-DEFAULT_PSP2CGC = Path(os.environ.get("PSP2CGC", r"K:\SCE\PSP2_SDK_3.570\host_tools\bin\psp2cgc.exe"))
-DEFAULT_PACKER  = Path(os.environ.get("VGXM_PACK_BANK", r"K:\VitaGXM\tools\vgxm_pack_bank.py"))
-DEFAULT_REMOTE  = Path(os.environ.get("VGXM_BAKE_REMOTE", r"K:\VitaGXM\tools\bake_remote.py"))
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _default_psp2cgc() -> str:
+    env_p = os.environ.get("PSP2CGC", "")
+    if env_p:
+        return env_p
+    host_tools = os.environ.get("VITA_HOST_TOOLS", "")
+    if host_tools:
+        for name in ("psp2cgc.exe", "psp2cgc"):
+            cand = Path(host_tools) / name
+            if cand.exists():
+                return str(cand)
+    return shutil.which("psp2cgc") or shutil.which("psp2cgc.exe") or "psp2cgc"
+
+
+DEFAULT_PSP2CGC = Path(_default_psp2cgc())
+DEFAULT_PACKER  = Path(os.environ.get("VGXM_PACK_BANK", str(ROOT.parent / "VitaGXM" / "tools" / "vgxm_pack_bank.py")))
+DEFAULT_REMOTE  = Path(os.environ.get("VGXM_BAKE_REMOTE", str(ROOT.parent / "VitaGXM" / "tools" / "bake_remote.py")))
 
 
 def detect_profile(name: str) -> str:

@@ -4,6 +4,9 @@
 #include "vgcx_internal.h"
 #include "vgcx_shader_bank_data.h"
 #include <stdio.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 static void resolve_vert_uniforms(VgcxShaderProgram *p, const VgxmShader *vs) {
     p->u_proj       = vgxm_shader_uniform(vs, "u_proj");
@@ -87,17 +90,25 @@ VgcxResult vgcx_render_init(void) {
     }
 
     g_vgcx.pipe_cap = g_vgcx.desc.pipeline_cache_capacity ? g_vgcx.desc.pipeline_cache_capacity : 512u;
+    if (g_vgcx.pipe_cap > 768u) g_vgcx.pipe_cap = 768u; /* Keep load <= 75% of fixed pipe_hash_tab[1024] */
     g_vgcx.tex_cap  = g_vgcx.desc.tex_cache_capacity      ? g_vgcx.desc.tex_cache_capacity      : 256u;
     g_vgcx.dl_cap   = g_vgcx.desc.dl_cache_capacity       ? g_vgcx.desc.dl_cache_capacity       : 256u;
 
-    g_vgcx.pipe_cache = (VgcxPipelineEntry *)calloc(g_vgcx.pipe_cap, sizeof(VgcxPipelineEntry));
-    g_vgcx.tex_cache  = (VgcxTexCacheEntry *)calloc(g_vgcx.tex_cap,  sizeof(VgcxTexCacheEntry));
-    g_vgcx.dl_cache   = (VgcxDlCacheEntry  *)calloc(g_vgcx.dl_cap,   sizeof(VgcxDlCacheEntry));
-    if (!g_vgcx.pipe_cache || !g_vgcx.tex_cache || !g_vgcx.dl_cache) {
+    uint32_t th_size = 512u;
+    while (th_size < g_vgcx.tex_cap * 2u && th_size < (1u << 20)) th_size <<= 1u;
+
+    g_vgcx.pipe_cache   = (VgcxPipelineEntry *)calloc(g_vgcx.pipe_cap, sizeof(VgcxPipelineEntry));
+    g_vgcx.tex_cache    = (VgcxTexCacheEntry *)calloc(g_vgcx.tex_cap,  sizeof(VgcxTexCacheEntry));
+    g_vgcx.tex_hash_tab = (int32_t *)malloc((size_t)th_size * sizeof(int32_t));
+    g_vgcx.dl_cache     = (VgcxDlCacheEntry  *)calloc(g_vgcx.dl_cap,   sizeof(VgcxDlCacheEntry));
+    if (!g_vgcx.pipe_cache || !g_vgcx.tex_cache || !g_vgcx.tex_hash_tab || !g_vgcx.dl_cache) {
         vgcx_render_shutdown();
         return VGCX_ERR_OUT_OF_MEMORY;
     }
 
+    g_vgcx.tex_hash_mask = th_size - 1u;
+    g_vgcx.tex_inval_gen = 1u;
+    memset(g_vgcx.tex_hash_tab, -1, (size_t)th_size * sizeof(int32_t));
     memset(g_vgcx.spec_vhash_tab, -1, sizeof(g_vgcx.spec_vhash_tab));
     memset(g_vgcx.spec_fhash_tab, -1, sizeof(g_vgcx.spec_fhash_tab));
     memset(g_vgcx.pipe_hash_tab,  -1, sizeof(g_vgcx.pipe_hash_tab));
@@ -106,6 +117,11 @@ VgcxResult vgcx_render_init(void) {
 }
 
 void vgcx_tex_cache_invalidate_all(void) {
+    g_vgcx.tex_inval_gen++;
+    if (g_vgcx.tex_inval_gen == 0u) g_vgcx.tex_inval_gen = 1u;
+    if (g_vgcx.tex_hash_tab) {
+        memset(g_vgcx.tex_hash_tab, -1, (size_t)(g_vgcx.tex_hash_mask + 1u) * sizeof(int32_t));
+    }
     if (!g_vgcx.tex_cache) return;
     for (uint32_t i = 0; i < g_vgcx.tex_cap; ++i) {
         if (g_vgcx.tex_cache[i].in_use && g_vgcx.tex_cache[i].tex) {
@@ -145,9 +161,49 @@ static void pipe_hash_rebuild(void) {
     memset(g_vgcx.pipe_hash_tab, -1, sizeof(g_vgcx.pipe_hash_tab));
     for (uint32_t i = 0; i < g_vgcx.pipe_count; ++i) {
         uint32_t slot = hash_pipe_key(&g_vgcx.pipe_cache[i].key) & 1023u;
-        while (g_vgcx.pipe_hash_tab[slot] >= 0) slot = (slot + 1u) & 1023u;
-        g_vgcx.pipe_hash_tab[slot] = (int16_t)i;
+        for (uint32_t p = 0; p < 1024u; ++p) {
+            if (g_vgcx.pipe_hash_tab[slot] < 0) {
+                g_vgcx.pipe_hash_tab[slot] = (int16_t)i;
+                break;
+            }
+            slot = (slot + 1u) & 1023u;
+        }
     }
+}
+
+static void clear_spec_miss_cache(void) {
+    /* Compact out negative-cached entries so newly registered lookup/miss/Cg backends are queried */
+    uint32_t nv = 0u;
+    memset(g_vgcx.spec_vhash_tab, -1, sizeof(g_vgcx.spec_vhash_tab));
+    for (uint32_t i = 0; i < g_vgcx.spec_vcount; ++i) {
+        if (!g_vgcx.spec_vcache[i].miss_cached && g_vgcx.spec_vcache[i].shader) {
+            if (nv != i) g_vgcx.spec_vcache[nv] = g_vgcx.spec_vcache[i];
+            uint32_t hslot = (uint32_t)((g_vgcx.spec_vcache[nv].hash ^ (g_vgcx.spec_vcache[nv].hash >> 32)) & 511u);
+            while (g_vgcx.spec_vhash_tab[hslot] >= 0) hslot = (hslot + 1u) & 511u;
+            g_vgcx.spec_vhash_tab[hslot] = (int16_t)nv;
+            nv++;
+        }
+    }
+    if (nv < g_vgcx.spec_vcount) {
+        memset(&g_vgcx.spec_vcache[nv], 0, (size_t)(g_vgcx.spec_vcount - nv) * sizeof(VgcxSpecShaderEntry));
+    }
+    g_vgcx.spec_vcount = nv;
+
+    uint32_t nf = 0u;
+    memset(g_vgcx.spec_fhash_tab, -1, sizeof(g_vgcx.spec_fhash_tab));
+    for (uint32_t i = 0; i < g_vgcx.spec_fcount; ++i) {
+        if (!g_vgcx.spec_fcache[i].miss_cached && g_vgcx.spec_fcache[i].shader) {
+            if (nf != i) g_vgcx.spec_fcache[nf] = g_vgcx.spec_fcache[i];
+            uint32_t hslot = (uint32_t)((g_vgcx.spec_fcache[nf].hash ^ (g_vgcx.spec_fcache[nf].hash >> 32)) & 511u);
+            while (g_vgcx.spec_fhash_tab[hslot] >= 0) hslot = (hslot + 1u) & 511u;
+            g_vgcx.spec_fhash_tab[hslot] = (int16_t)nf;
+            nf++;
+        }
+    }
+    if (nf < g_vgcx.spec_fcount) {
+        memset(&g_vgcx.spec_fcache[nf], 0, (size_t)(g_vgcx.spec_fcount - nf) * sizeof(VgcxSpecShaderEntry));
+    }
+    g_vgcx.spec_fcount = nf;
 }
 
 void vgcx_shadergen_unload_bank(void) {
@@ -167,8 +223,8 @@ void vgcx_shadergen_unload_bank(void) {
         pipe_hash_rebuild();
     }
     for (uint32_t i = 0; i < VGCX_SPEC_CACHE_CAP; ++i) {
-        if (g_vgcx.spec_vcache[i].shader) vgxm_shader_destroy(g_vgcx.spec_vcache[i].shader);
-        if (g_vgcx.spec_fcache[i].shader) vgxm_shader_destroy(g_vgcx.spec_fcache[i].shader);
+        if (g_vgcx.spec_vcache[i].shader && g_vgcx.spec_vcache[i].owned) vgxm_shader_destroy(g_vgcx.spec_vcache[i].shader);
+        if (g_vgcx.spec_fcache[i].shader && g_vgcx.spec_fcache[i].owned) vgxm_shader_destroy(g_vgcx.spec_fcache[i].shader);
     }
     memset(g_vgcx.spec_vcache, 0, sizeof(g_vgcx.spec_vcache));
     memset(g_vgcx.spec_fcache, 0, sizeof(g_vgcx.spec_fcache));
@@ -212,6 +268,7 @@ void vgcx_shadergen_enable_miss_dump(const char *dump_dir) {
     }
     snprintf(g_vgcx.miss_dump_dir, sizeof(g_vgcx.miss_dump_dir), "%s", dump_dir);
     g_vgcx.dumped_count = 0u;
+    clear_spec_miss_cache();
     g_vgcx.shader_state_dirty = true;
     g_vgcx.pipe_state_dirty   = true;
 }
@@ -222,6 +279,7 @@ void vgcx_shadergen_enable_runtime_cg(const char *cache_dir) {
         return;
     }
     snprintf(g_vgcx.runtime_cg_dir, sizeof(g_vgcx.runtime_cg_dir), "%s", cache_dir);
+    clear_spec_miss_cache();
     g_vgcx.shader_state_dirty = true;
     g_vgcx.pipe_state_dirty   = true;
 }
@@ -229,6 +287,7 @@ void vgcx_shadergen_enable_runtime_cg(const char *cache_dir) {
 void vgcx_shadergen_set_miss_callback(VgcxShaderMissFn fn, void *user) {
     g_vgcx.spec_miss_cb   = fn;
     g_vgcx.spec_miss_user = user;
+    clear_spec_miss_cache();
     g_vgcx.shader_state_dirty = true;
     g_vgcx.pipe_state_dirty   = true;
 }
@@ -236,6 +295,7 @@ void vgcx_shadergen_set_miss_callback(VgcxShaderMissFn fn, void *user) {
 void vgcx_shadergen_set_lookup_callback(VgcxShaderLookupFn fn, void *user) {
     g_vgcx.spec_lookup_cb   = fn;
     g_vgcx.spec_lookup_user = user;
+    clear_spec_miss_cache();
     g_vgcx.shader_state_dirty = true;
     g_vgcx.pipe_state_dirty   = true;
 }
@@ -250,9 +310,11 @@ void vgcx_render_shutdown(void) {
             if (g_vgcx.pipe_cache[i].pipe) vgxm_pipeline_destroy(g_vgcx.pipe_cache[i].pipe);
         }
     }
-    free(g_vgcx.pipe_cache); g_vgcx.pipe_cache = NULL; g_vgcx.pipe_count = 0u;
-    free(g_vgcx.tex_cache);  g_vgcx.tex_cache  = NULL;
-    free(g_vgcx.dl_cache);   g_vgcx.dl_cache   = NULL;
+    free(g_vgcx.pipe_cache);   g_vgcx.pipe_cache   = NULL; g_vgcx.pipe_count = 0u;
+    free(g_vgcx.tex_cache);    g_vgcx.tex_cache    = NULL;
+    free(g_vgcx.tex_hash_tab); g_vgcx.tex_hash_tab = NULL; g_vgcx.tex_hash_mask = 0u;
+    free(g_vgcx.tex_scratch);  g_vgcx.tex_scratch  = NULL; g_vgcx.tex_scratch_cap = 0u;
+    free(g_vgcx.dl_cache);     g_vgcx.dl_cache     = NULL;
 
     if (g_vgcx.white_tex) { vgxm_texture_destroy(g_vgcx.white_tex); g_vgcx.white_tex = NULL; }
 
@@ -327,7 +389,7 @@ static VgxmFilter to_vgxm_filter(VgcxTexFilter f) {
 static VgxmPipeline *get_or_create_pipeline(const VgcxPipelineKey *key,
                                             const VgcxShaderProgram *prog_override) {
     uint32_t hslot = hash_pipe_key(key) & 1023u;
-    for (;;) {
+    for (uint32_t probe = 0; probe < 1024u; ++probe) {
         int16_t idx = g_vgcx.pipe_hash_tab[hslot];
         if (idx < 0) break;
         if (memcmp(&g_vgcx.pipe_cache[idx].key, key, sizeof(*key)) == 0) {
@@ -425,6 +487,43 @@ static VgxmPipeline *get_or_create_pipeline(const VgcxPipelineKey *key,
  * LRU Texture Cache (CMPR->DXT1, Native P4/P8 Palettes, All 11 GC Formats)
  * ========================================================================= */
 
+static uint32_t hash_tex_key(const void *data, uint16_t w, uint16_t h, VgcxTexFmt fmt, uint64_t thash) {
+    uint64_t k = (uint64_t)(uintptr_t)data * 0x9E3779B97F4A7C15ULL;
+    k ^= (((uint64_t)w) | ((uint64_t)h << 16) | ((uint64_t)fmt << 32)) * 0xBF58476D1CE4E5B9ULL;
+    k ^= thash * 0x94D049BB133111EBULL;
+    k ^= k >> 31;
+    return (uint32_t)k;
+}
+
+static void tex_hash_rebuild(void) {
+    if (!g_vgcx.tex_hash_tab) return;
+    uint32_t mask = g_vgcx.tex_hash_mask;
+    memset(g_vgcx.tex_hash_tab, -1, (size_t)(mask + 1u) * sizeof(int32_t));
+    for (uint32_t i = 0; i < g_vgcx.tex_cap; ++i) {
+        const VgcxTexCacheEntry *e = &g_vgcx.tex_cache[i];
+        if (!e->in_use) continue;
+        uint32_t slot = hash_tex_key(e->data, e->width, e->height, e->format, e->tlut_hash) & mask;
+        for (uint32_t p = 0; p <= mask; ++p) {
+            if (g_vgcx.tex_hash_tab[slot] < 0) {
+                g_vgcx.tex_hash_tab[slot] = (int32_t)i;
+                break;
+            }
+            slot = (slot + 1u) & mask;
+        }
+    }
+}
+
+static uint8_t *ensure_tex_scratch(size_t needed) {
+    if (needed <= g_vgcx.tex_scratch_cap && g_vgcx.tex_scratch) return g_vgcx.tex_scratch;
+    size_t cap = g_vgcx.tex_scratch_cap ? g_vgcx.tex_scratch_cap : 65536u;
+    while (cap < needed) cap *= 2u;
+    uint8_t *nb = (uint8_t *)realloc(g_vgcx.tex_scratch, cap);
+    if (!nb) return NULL;
+    g_vgcx.tex_scratch     = nb;
+    g_vgcx.tex_scratch_cap = cap;
+    return nb;
+}
+
 const VgxmTexture *vgcx_resolve_bound_texture(uint32_t map_idx) {
     if (map_idx >= VGCX_MAX_TEX_MAPS || !g_vgcx.bound_tex[map_idx].valid) {
         return g_vgcx.white_tex;
@@ -454,7 +553,6 @@ const VgxmTexture *vgcx_resolve_bound_texture(uint32_t map_idx) {
     size_t raw_bytes = vgcx_tex_level_size(obj->format, obj->width, obj->height);
     if (raw_bytes == 0u) return g_vgcx.white_tex;
 
-    uint64_t chash = vgcx_tex_hash_bytes(obj->data, raw_bytes);
     uint64_t thash = 0u;
     const VgcxTlutSlot *tlut = NULL;
     if (vgcx_tex_format_is_paletted(obj->format) && obj->tlut_name < VGCX_MAX_TLUTS) {
@@ -462,31 +560,66 @@ const VgxmTexture *vgcx_resolve_bound_texture(uint32_t map_idx) {
         thash = tlut->valid ? tlut->hash : 0u;
     }
 
-    /* Cache lookup */
-    uint32_t evict_idx = 0u;
-    uint64_t oldest_frame = UINT64_MAX;
-    for (uint32_t i = 0; i < g_vgcx.tex_cap; ++i) {
-        VgcxTexCacheEntry *e = &g_vgcx.tex_cache[i];
+    /* O(1) open-addressing cache lookup (avoids per-draw linear scan and full 10 KiB content re-hash
+     * when texture cache generation has not been invalidated). */
+    const uint32_t mask = g_vgcx.tex_hash_mask;
+    uint32_t hslot = hash_tex_key(obj->data, obj->width, obj->height, obj->format, thash) & mask;
+    int32_t matched_idx = -1;
+    uint64_t chash = 0u;
+    bool chash_valid = false;
+    for (uint32_t p = 0; p <= mask; ++p) {
+        int32_t idx = g_vgcx.tex_hash_tab[hslot];
+        if (idx < 0) break;
+        VgcxTexCacheEntry *e = &g_vgcx.tex_cache[idx];
         if (e->in_use &&
             e->data == obj->data &&
             e->width == obj->width &&
             e->height == obj->height &&
             e->format == obj->format &&
-            e->content_hash == chash &&
             e->tlut_hash == thash) {
-            e->last_used_frame = g_vgcx.frame_counter;
-            vgxm_texture_set_sampler(e->tex,
-                                     to_vgxm_filter(obj->min_filt),
-                                     to_vgxm_filter(obj->mag_filt),
-                                     to_vgxm_wrap(obj->wrap_s),
-                                     to_vgxm_wrap(obj->wrap_t));
-            g_vgcx.stats.tex_cache_hits++;
-            return e->tex;
+            if (e->inval_gen == g_vgcx.tex_inval_gen) {
+                matched_idx = idx;
+                break;
+            }
+            if (!chash_valid) {
+                chash = vgcx_tex_hash_bytes(obj->data, raw_bytes);
+                chash_valid = true;
+            }
+            if (e->content_hash == chash) {
+                e->inval_gen = g_vgcx.tex_inval_gen;
+                matched_idx = idx;
+                break;
+            }
         }
+        hslot = (hslot + 1u) & mask;
+    }
+
+    if (matched_idx >= 0) {
+        VgcxTexCacheEntry *e = &g_vgcx.tex_cache[matched_idx];
+        e->last_used_frame = g_vgcx.frame_counter;
+        vgxm_texture_set_sampler(e->tex,
+                                 to_vgxm_filter(obj->min_filt),
+                                 to_vgxm_filter(obj->mag_filt),
+                                 to_vgxm_wrap(obj->wrap_s),
+                                 to_vgxm_wrap(obj->wrap_t));
+        g_vgcx.stats.tex_cache_hits++;
+        return e->tex;
+    }
+
+    if (!chash_valid) {
+        chash = vgcx_tex_hash_bytes(obj->data, raw_bytes);
+    }
+
+    /* Select an empty or LRU eviction slot only on cache miss */
+    uint32_t evict_idx = 0u;
+    uint64_t oldest_frame = UINT64_MAX;
+    for (uint32_t i = 0; i < g_vgcx.tex_cap; ++i) {
+        VgcxTexCacheEntry *e = &g_vgcx.tex_cache[i];
         if (!e->in_use) {
             evict_idx = i;
-            oldest_frame = 0u;
-        } else if (e->last_used_frame < oldest_frame) {
+            break;
+        }
+        if (e->last_used_frame < oldest_frame) {
             oldest_frame = e->last_used_frame;
             evict_idx = i;
         }
@@ -511,7 +644,7 @@ const VgxmTexture *vgcx_resolve_bound_texture(uint32_t map_idx) {
     if (obj->format == VGCX_TF_CMPR && g_vgcx.desc.direct_cmpr_dxt1 &&
         (obj->width & 3u) == 0u && (obj->height & 3u) == 0u) {
         size_t dxt_bytes = ((size_t)(obj->width / 4u) * (size_t)(obj->height / 4u)) * 8u;
-        uint8_t *dxt_buf = (uint8_t *)malloc(dxt_bytes);
+        uint8_t *dxt_buf = ensure_tex_scratch(dxt_bytes);
         if (dxt_buf) {
             if (vgcx_tex_cmpr_to_dxt1(obj->data, obj->width, obj->height, dxt_buf) == VGCX_OK) {
                 td.format       = VGXM_TEX_DXT1;
@@ -520,7 +653,6 @@ const VgxmTexture *vgcx_resolve_bound_texture(uint32_t map_idx) {
                 td.initial_bytes = dxt_bytes;
                 gpu_tex = vgxm_texture_create(&td);
             }
-            free(dxt_buf);
         }
     }
 
@@ -537,7 +669,7 @@ const VgxmTexture *vgcx_resolve_bound_texture(uint32_t map_idx) {
         size_t idx_bytes = is_c4
             ? (((size_t)obj->width + 1u) / 2u) * (size_t)obj->height
             : (size_t)obj->width * (size_t)obj->height;
-        uint8_t *idx_buf = (uint8_t *)malloc(idx_bytes);
+        uint8_t *idx_buf = ensure_tex_scratch(idx_bytes);
         if (idx_buf) {
             VgcxResult ur = is_c4
                 ? vgcx_tex_untile_c4_p4(obj->data, obj->width, obj->height, idx_buf)
@@ -556,14 +688,13 @@ const VgxmTexture *vgcx_resolve_bound_texture(uint32_t map_idx) {
                 }
                 td.palette_rgba = NULL;
             }
-            free(idx_buf);
         }
     }
 
     /* Universal path: decode GC tiled format to linear RGBA8, then optionally Morton-swizzle */
     if (!gpu_tex) {
         size_t rgba_bytes = (size_t)obj->width * (size_t)obj->height * 4u;
-        uint8_t *rgba_buf = (uint8_t *)malloc(rgba_bytes);
+        uint8_t *rgba_buf = ensure_tex_scratch(rgba_bytes);
         if (!rgba_buf) return g_vgcx.white_tex;
 
         uint32_t *big_tlut = NULL;
@@ -600,13 +731,13 @@ const VgxmTexture *vgcx_resolve_bound_texture(uint32_t map_idx) {
             }
         }
         free(big_tlut);
-        free(rgba_buf);
     }
 
     if (!gpu_tex) return g_vgcx.white_tex;
 
     VgcxTexCacheEntry *slot = &g_vgcx.tex_cache[evict_idx];
-    if (slot->in_use && slot->tex) {
+    bool evicted = slot->in_use;
+    if (evicted && slot->tex) {
         vgxm_texture_destroy(slot->tex);
     }
     slot->data            = obj->data;
@@ -616,8 +747,14 @@ const VgxmTexture *vgcx_resolve_bound_texture(uint32_t map_idx) {
     slot->content_hash    = chash;
     slot->tlut_hash       = thash;
     slot->last_used_frame = g_vgcx.frame_counter;
+    slot->inval_gen       = g_vgcx.tex_inval_gen;
     slot->tex             = gpu_tex;
     slot->in_use          = true;
+    if (evicted) {
+        tex_hash_rebuild();
+    } else {
+        g_vgcx.tex_hash_tab[hslot] = (int32_t)evict_idx;
+    }
     return gpu_tex;
 }
 
@@ -768,42 +905,63 @@ static void upload_uniforms(const VgcxShaderProgram *prog, uint8_t tier_idx,
 
         if (prog->u_light_pos.param || prog->u_light_dir.param || prog->u_light_col.param ||
             prog->u_light_attn.param || prog->u_light_attn2.param) {
-            uint32_t light_cnt = max_lights;
             if (is_spec) {
-                uint32_t active_mask = (g_vgcx.color_ctrl[0].enable ? g_vgcx.color_ctrl[0].light_mask : 0u) |
-                                       (g_vgcx.color_ctrl[1].enable ? g_vgcx.color_ctrl[1].light_mask : 0u) |
-                                       (g_vgcx.alpha_ctrl[0].enable ? g_vgcx.alpha_ctrl[0].light_mask : 0u) |
-                                       (g_vgcx.alpha_ctrl[1].enable ? g_vgcx.alpha_ctrl[1].light_mask : 0u);
-                uint32_t hi = 0u;
-                for (uint32_t i = 0; i < max_lights; ++i) {
-                    if (active_mask & (1u << i)) hi = i + 1u;
+                if (g_vgcx.u_dirty & VGCX_UDIRTY_LIGHTS) {
+                    uint32_t active_mask = (g_vgcx.color_ctrl[0].enable ? g_vgcx.color_ctrl[0].light_mask : 0u) |
+                                           (g_vgcx.color_ctrl[1].enable ? g_vgcx.color_ctrl[1].light_mask : 0u) |
+                                           (g_vgcx.alpha_ctrl[0].enable ? g_vgcx.alpha_ctrl[0].light_mask : 0u) |
+                                           (g_vgcx.alpha_ctrl[1].enable ? g_vgcx.alpha_ctrl[1].light_mask : 0u);
+                    uint32_t hi = 0u;
+                    for (uint32_t i = 0; i < max_lights; ++i) {
+                        if (active_mask & (1u << i)) hi = i + 1u;
+                    }
+                    uint32_t lc = hi ? hi : 1u;
+                    g_vgcx.u_light_cnt = lc;
+                    for (uint32_t i = 0; i < lc; ++i) {
+                        const VgcxLightObj *L = &g_vgcx.lights[i];
+                        uint32_t bit = 1u << i;
+                        float en0 = (g_vgcx.color_ctrl[0].enable && (g_vgcx.color_ctrl[0].light_mask & bit)) ? 1.0f : 0.0f;
+                        float en1 = (g_vgcx.color_ctrl[1].enable && (g_vgcx.color_ctrl[1].light_mask & bit)) ? 1.0f : 0.0f;
+                        g_vgcx.u_lpos[i * 4u + 0u]   = L->px; g_vgcx.u_lpos[i * 4u + 1u]   = L->py;
+                        g_vgcx.u_lpos[i * 4u + 2u]   = L->pz; g_vgcx.u_lpos[i * 4u + 3u]   = en0;
+                        g_vgcx.u_ldir[i * 4u + 0u]   = L->dx; g_vgcx.u_ldir[i * 4u + 1u]   = L->dy;
+                        g_vgcx.u_ldir[i * 4u + 2u]   = L->dz; g_vgcx.u_ldir[i * 4u + 3u]   = en1;
+                        g_vgcx.u_lattn[i * 4u + 0u]  = L->a0; g_vgcx.u_lattn[i * 4u + 1u]  = L->a1;
+                        g_vgcx.u_lattn[i * 4u + 2u]  = L->k0; g_vgcx.u_lattn[i * 4u + 3u]  = L->k1;
+                        g_vgcx.u_lattn2[i * 4u + 0u] = L->a2; g_vgcx.u_lattn2[i * 4u + 1u] = L->k2;
+                        g_vgcx.u_lattn2[i * 4u + 2u] = 0.0f;  g_vgcx.u_lattn2[i * 4u + 3u] = 0.0f;
+                    }
+                    g_vgcx.u_dirty &= ~VGCX_UDIRTY_LIGHTS;
                 }
-                light_cnt = hi ? hi : 1u;
-            }
-            if (prog->u_light_pos.param) {
-                float lpos[32];
-                for (uint32_t i = 0; i < light_cnt; ++i) {
-                    const VgcxLightObj *L = &g_vgcx.lights[i];
-                    uint32_t bit = 1u << i;
-                    float en0 = (g_vgcx.color_ctrl[0].enable && (g_vgcx.color_ctrl[0].light_mask & bit)) ? 1.0f : 0.0f;
-                    lpos[i * 4u + 0u] = L->px; lpos[i * 4u + 1u] = L->py; lpos[i * 4u + 2u] = L->pz; lpos[i * 4u + 3u] = en0;
+                uint32_t light_cnt = g_vgcx.u_light_cnt;
+                if (prog->u_light_pos.param)   write_u_f32(vbuf, prog->u_light_pos,   g_vgcx.u_lpos,              light_cnt * 4u);
+                if (prog->u_light_dir.param)   write_u_f32(vbuf, prog->u_light_dir,   g_vgcx.u_ldir,              light_cnt * 4u);
+                if (prog->u_light_col.param)   write_u_f32(vbuf, prog->u_light_col,   &g_vgcx.light_col_f[0][0],  light_cnt * 4u);
+                if (prog->u_light_attn.param)  write_u_f32(vbuf, prog->u_light_attn,  g_vgcx.u_lattn,             light_cnt * 4u);
+                if (prog->u_light_attn2.param) write_u_f32(vbuf, prog->u_light_attn2, g_vgcx.u_lattn2,            light_cnt * 4u);
+            } else {
+                uint32_t light_cnt = max_lights;
+                if (prog->u_light_pos.param) {
+                    float lpos[32];
+                    for (uint32_t i = 0; i < light_cnt; ++i) {
+                        const VgcxLightObj *L = &g_vgcx.lights[i];
+                        uint32_t bit = 1u << i;
+                        float en0 = (g_vgcx.color_ctrl[0].enable && (g_vgcx.color_ctrl[0].light_mask & bit)) ? 1.0f : 0.0f;
+                        lpos[i * 4u + 0u] = L->px; lpos[i * 4u + 1u] = L->py; lpos[i * 4u + 2u] = L->pz; lpos[i * 4u + 3u] = en0;
+                    }
+                    write_u_f32(vbuf, prog->u_light_pos, lpos, light_cnt * 4u);
                 }
-                write_u_f32(vbuf, prog->u_light_pos, lpos, light_cnt * 4u);
-            }
-            if (prog->u_light_dir.param) {
-                float ldir[32];
-                for (uint32_t i = 0; i < light_cnt; ++i) {
-                    const VgcxLightObj *L = &g_vgcx.lights[i];
-                    uint32_t bit = 1u << i;
-                    float en1 = (g_vgcx.color_ctrl[1].enable && (g_vgcx.color_ctrl[1].light_mask & bit)) ? 1.0f : 0.0f;
-                    ldir[i * 4u + 0u] = L->dx; ldir[i * 4u + 1u] = L->dy; ldir[i * 4u + 2u] = L->dz; ldir[i * 4u + 3u] = en1;
+                if (prog->u_light_dir.param) {
+                    float ldir[32];
+                    for (uint32_t i = 0; i < light_cnt; ++i) {
+                        const VgcxLightObj *L = &g_vgcx.lights[i];
+                        uint32_t bit = 1u << i;
+                        float en1 = (g_vgcx.color_ctrl[1].enable && (g_vgcx.color_ctrl[1].light_mask & bit)) ? 1.0f : 0.0f;
+                        ldir[i * 4u + 0u] = L->dx; ldir[i * 4u + 1u] = L->dy; ldir[i * 4u + 2u] = L->dz; ldir[i * 4u + 3u] = en1;
+                    }
+                    write_u_f32(vbuf, prog->u_light_dir, ldir, light_cnt * 4u);
                 }
-                write_u_f32(vbuf, prog->u_light_dir, ldir, light_cnt * 4u);
-            }
-            if (prog->u_light_col.param) {
-                if (is_spec) {
-                    write_u_f32(vbuf, prog->u_light_col, &g_vgcx.light_col_f[0][0], light_cnt * 4u);
-                } else {
+                if (prog->u_light_col.param) {
                     float lcol[32];
                     for (uint32_t i = 0; i < light_cnt; ++i) {
                         const VgcxLightObj *L = &g_vgcx.lights[i];
@@ -817,86 +975,102 @@ static void upload_uniforms(const VgcxShaderProgram *prog, uint8_t tier_idx,
                     }
                     write_u_f32(vbuf, prog->u_light_col, lcol, light_cnt * 4u);
                 }
-            }
-            if (prog->u_light_attn.param) {
-                float lattn[32];
-                for (uint32_t i = 0; i < light_cnt; ++i) {
-                    const VgcxLightObj *L = &g_vgcx.lights[i];
-                    lattn[i * 4u + 0u] = L->a0; lattn[i * 4u + 1u] = L->a1;
-                    lattn[i * 4u + 2u] = L->k0; lattn[i * 4u + 3u] = L->k1;
+                if (prog->u_light_attn.param) {
+                    float lattn[32];
+                    for (uint32_t i = 0; i < light_cnt; ++i) {
+                        const VgcxLightObj *L = &g_vgcx.lights[i];
+                        lattn[i * 4u + 0u] = L->a0; lattn[i * 4u + 1u] = L->a1;
+                        lattn[i * 4u + 2u] = L->k0; lattn[i * 4u + 3u] = L->k1;
+                    }
+                    write_u_f32(vbuf, prog->u_light_attn, lattn, light_cnt * 4u);
                 }
-                write_u_f32(vbuf, prog->u_light_attn, lattn, light_cnt * 4u);
-            }
-            if (prog->u_light_attn2.param) {
-                float lattn2[32];
-                for (uint32_t i = 0; i < light_cnt; ++i) {
-                    const VgcxLightObj *L = &g_vgcx.lights[i];
-                    lattn2[i * 4u + 0u] = L->a2; lattn2[i * 4u + 1u] = L->k2;
-                    lattn2[i * 4u + 2u] = 0.0f;  lattn2[i * 4u + 3u] = 0.0f;
+                if (prog->u_light_attn2.param) {
+                    float lattn2[32];
+                    for (uint32_t i = 0; i < light_cnt; ++i) {
+                        const VgcxLightObj *L = &g_vgcx.lights[i];
+                        lattn2[i * 4u + 0u] = L->a2; lattn2[i * 4u + 1u] = L->k2;
+                        lattn2[i * 4u + 2u] = 0.0f;  lattn2[i * 4u + 3u] = 0.0f;
+                    }
+                    write_u_f32(vbuf, prog->u_light_attn2, lattn2, light_cnt * 4u);
                 }
-                write_u_f32(vbuf, prog->u_light_attn2, lattn2, light_cnt * 4u);
             }
         }
 
         uint32_t active_tgens = max_tgens;
-        if (is_spec && g_vgcx.num_tex_gens > 0u && g_vgcx.num_tex_gens < active_tgens) {
-            active_tgens = g_vgcx.num_tex_gens;
+        if (is_spec) {
+            /* Match capture_keys() bumped count so declared u_texmtx/u_postmtx slots are never garbage */
+            uint32_t spec_tgens = g_vgcx.cached_spec_num_tgens ? (uint32_t)g_vgcx.cached_spec_num_tgens
+                                                               : (uint32_t)g_vgcx.num_tex_gens;
+            if (spec_tgens > 0u && spec_tgens < active_tgens) {
+                active_tgens = spec_tgens;
+            }
         }
         if (prog->u_texgen_cfg.param) {
-            float tgcfg[16];
-            for (uint32_t t = 0; t < active_tgens; ++t) {
-                const VgcxTexGenState *tg = &g_vgcx.texgen[t];
-                float src_kind = 0.0f;
-                if (tg->src == VGCX_TG_POS)      src_kind = 4.0f;
-                else if (tg->src == VGCX_TG_NRM) src_kind = 5.0f;
-                else if (tg->src >= VGCX_TG_TEX0 && tg->src <= VGCX_TG_TEX3) src_kind = (float)(tg->src - VGCX_TG_TEX0);
-                tgcfg[t * 4u + 0u] = src_kind;
-                tgcfg[t * 4u + 1u] = (tg->func == VGCX_TG_MTX3x4) ? 1.0f : 0.0f;
-                if (is_spec) {
-                    tgcfg[t * 4u + 2u] = g_vgcx.texgen_inv_s[t];
-                    tgcfg[t * 4u + 3u] = g_vgcx.texgen_inv_t[t];
-                } else {
-                    tgcfg[t * 4u + 2u] = tg->normalize ? 1.0f : 0.0f;
-                    tgcfg[t * 4u + 3u] = g_vgcx.texgen_inv_s[t];
+            if (g_vgcx.u_dirty & VGCX_UDIRTY_TEXGEN) {
+                for (uint32_t t = 0; t < 4u; ++t) {
+                    const VgcxTexGenState *tg = &g_vgcx.texgen[t];
+                    float src_kind = 0.0f;
+                    if (tg->src == VGCX_TG_POS)      src_kind = 4.0f;
+                    else if (tg->src == VGCX_TG_NRM) src_kind = 5.0f;
+                    else if (tg->src >= VGCX_TG_TEX0 && tg->src <= VGCX_TG_TEX3) src_kind = (float)(tg->src - VGCX_TG_TEX0);
+                    g_vgcx.u_tgcfg[t * 4u + 0u] = src_kind;
+                    g_vgcx.u_tgcfg[t * 4u + 1u] = (tg->func == VGCX_TG_MTX3x4) ? 1.0f : 0.0f;
+                    g_vgcx.u_tgcfg[t * 4u + 2u] = g_vgcx.texgen_inv_s[t];
+                    g_vgcx.u_tgcfg[t * 4u + 3u] = g_vgcx.texgen_inv_t[t];
                 }
+                g_vgcx.u_dirty &= ~VGCX_UDIRTY_TEXGEN;
             }
-            write_u_f32(vbuf, prog->u_texgen_cfg, tgcfg, active_tgens * 4u);
+            write_u_f32(vbuf, prog->u_texgen_cfg, g_vgcx.u_tgcfg, active_tgens * 4u);
         }
         if (prog->u_texmtx.param) {
-            float tmtx[48];
-            for (uint32_t t = 0; t < active_tgens; ++t) {
-                const VgcxTexGenState *tg = &g_vgcx.texgen[t];
-                const float *m = kId34;
-                if (tg->mtx < VGCX_TEXMTX0) {
-                    uint32_t slot = tg->mtx / 3u;
-                    if (slot < VGCX_MAX_POS_MTX) m = &g_vgcx.pos_mtx[slot][0][0];
-                } else if (tg->mtx < VGCX_IDENTITY) {
-                    uint32_t slot = (tg->mtx - VGCX_TEXMTX0) / 3u;
-                    if (slot < VGCX_MAX_TEX_MTX) m = &g_vgcx.tex_mtx[slot][0][0];
+            if (g_vgcx.u_dirty & VGCX_UDIRTY_TEXMTX) {
+                for (uint32_t t = 0; t < 4u; ++t) {
+                    const VgcxTexGenState *tg = &g_vgcx.texgen[t];
+                    const float *m = kId34;
+                    if (tg->mtx < VGCX_TEXMTX0) {
+                        uint32_t slot = tg->mtx / 3u;
+                        if (slot < VGCX_MAX_POS_MTX) m = &g_vgcx.pos_mtx[slot][0][0];
+                    } else if (tg->mtx < VGCX_IDENTITY) {
+                        uint32_t slot = (tg->mtx - VGCX_TEXMTX0) / 3u;
+                        if (slot < VGCX_MAX_TEX_MTX) m = &g_vgcx.tex_mtx[slot][0][0];
+                    }
+                    memcpy(&g_vgcx.u_tmtx[t * 12u], m, 12u * sizeof(float));
                 }
-                memcpy(&tmtx[t * 12u], m, 12u * sizeof(float));
+                g_vgcx.u_dirty &= ~VGCX_UDIRTY_TEXMTX;
             }
-            write_u_f32(vbuf, prog->u_texmtx, tmtx, active_tgens * 12u);
+            write_u_f32(vbuf, prog->u_texmtx, g_vgcx.u_tmtx, active_tgens * 12u);
         }
         if (prog->u_postmtx.param) {
-            float pmtx[48];
-            for (uint32_t t = 0; t < active_tgens; ++t) {
-                const VgcxTexGenState *tg = &g_vgcx.texgen[t];
-                const float *pm = kId34;
-                if (tg->postmtx >= VGCX_PTTEXMTX0 && tg->postmtx < VGCX_PTIDENTITY) {
-                    uint32_t pslot = (tg->postmtx - VGCX_PTTEXMTX0) / 3u;
-                    if (pslot < VGCX_MAX_POST_TEX_MTX) pm = &g_vgcx.post_tex_mtx[pslot][0][0];
+            if (g_vgcx.u_dirty & VGCX_UDIRTY_POSTMTX) {
+                for (uint32_t t = 0; t < 4u; ++t) {
+                    const VgcxTexGenState *tg = &g_vgcx.texgen[t];
+                    const float *pm = kId34;
+                    if (tg->postmtx >= VGCX_PTTEXMTX0 && tg->postmtx < VGCX_PTIDENTITY) {
+                        uint32_t pslot = (tg->postmtx - VGCX_PTTEXMTX0) / 3u;
+                        if (pslot < VGCX_MAX_POST_TEX_MTX) pm = &g_vgcx.post_tex_mtx[pslot][0][0];
+                    }
+                    memcpy(&g_vgcx.u_pmtx[t * 12u], pm, 12u * sizeof(float));
                 }
-                memcpy(&pmtx[t * 12u], pm, 12u * sizeof(float));
+                g_vgcx.u_dirty &= ~VGCX_UDIRTY_POSTMTX;
             }
-            write_u_f32(vbuf, prog->u_postmtx, pmtx, active_tgens * 12u);
+            write_u_f32(vbuf, prog->u_postmtx, g_vgcx.u_pmtx, active_tgens * 12u);
         }
 
         if (prog->u_fog_params.param) {
-            float is_ortho = 0.0f;
-            float fmode = fog_mode_code(g_vgcx.fog_type, &is_ortho);
-            float fparams[4] = { fmode, g_vgcx.fog_start, g_vgcx.fog_inv_range, is_ortho };
-            write_u_f32(vbuf, prog->u_fog_params, fparams, 4u);
+            if (g_vgcx.u_dirty & VGCX_UDIRTY_FOG) {
+                float is_ortho = 0.0f;
+                float fmode = fog_mode_code(g_vgcx.fog_type, &is_ortho);
+                g_vgcx.u_fparams[0] = fmode;
+                g_vgcx.u_fparams[1] = g_vgcx.fog_start;
+                g_vgcx.u_fparams[2] = g_vgcx.fog_inv_range;
+                g_vgcx.u_fparams[3] = is_ortho;
+                g_vgcx.u_fcol[0]    = g_vgcx.fog_color_f[0];
+                g_vgcx.u_fcol[1]    = g_vgcx.fog_color_f[1];
+                g_vgcx.u_fcol[2]    = g_vgcx.fog_color_f[2];
+                g_vgcx.u_fcol[3]    = -1.0f;
+                g_vgcx.u_dirty &= ~VGCX_UDIRTY_FOG;
+            }
+            write_u_f32(vbuf, prog->u_fog_params, g_vgcx.u_fparams, 4u);
         }
     }
 
@@ -980,12 +1154,14 @@ static void upload_uniforms(const VgcxShaderProgram *prog, uint8_t tier_idx,
 
         if (prog->u_tev_kcolor.param) {
             uint32_t kstages = is_spec ? active_stages : max_stages;
-            float kcol[32];
-            for (uint32_t s = 0; s < kstages; ++s) {
-                const VgcxTevStageState *ts = &g_vgcx.tev[s];
-                resolve_kcolor(ts->kcolor_sel, ts->kalpha_sel, &kcol[s * 4u]);
+            if (g_vgcx.u_dirty & VGCX_UDIRTY_KCOL) {
+                for (uint32_t s = 0; s < VGCX_MAX_TEV_STAGES; ++s) {
+                    const VgcxTevStageState *ts = &g_vgcx.tev[s];
+                    resolve_kcolor(ts->kcolor_sel, ts->kalpha_sel, &g_vgcx.u_kcol[s * 4u]);
+                }
+                g_vgcx.u_dirty &= ~VGCX_UDIRTY_KCOL;
             }
-            write_u_f32(fbuf, prog->u_tev_kcolor, kcol, kstages * 4u);
+            write_u_f32(fbuf, prog->u_tev_kcolor, g_vgcx.u_kcol, kstages * 4u);
         }
 
         if (prog->u_tev_reg_init.param) {
@@ -1004,31 +1180,45 @@ static void upload_uniforms(const VgcxShaderProgram *prog, uint8_t tier_idx,
         }
 
         if (prog->u_alpha_cfg.param) {
-            float acfg[4] = {
-                (float)g_vgcx.alpha_comp0,
-                g_vgcx.alpha_ref_f[0],
-                (float)g_vgcx.alpha_comp1,
-                g_vgcx.alpha_ref_f[1]
-            };
-            write_u_f32(fbuf, prog->u_alpha_cfg, acfg, 4u);
+            if (g_vgcx.u_dirty & VGCX_UDIRTY_ALPHA) {
+                g_vgcx.u_acfg[0] = (float)g_vgcx.alpha_comp0;
+                g_vgcx.u_acfg[1] = g_vgcx.alpha_ref_f[0];
+                g_vgcx.u_acfg[2] = (float)g_vgcx.alpha_comp1;
+                g_vgcx.u_acfg[3] = g_vgcx.alpha_ref_f[1];
+                g_vgcx.u_dirty &= ~VGCX_UDIRTY_ALPHA;
+            }
+            write_u_f32(fbuf, prog->u_alpha_cfg, g_vgcx.u_acfg, 4u);
         }
 
         if (prog->u_fog_color.param) {
-            float alpha_op_f = -1.0f;
-            if (!is_spec) {
+            if (is_spec) {
+                if (g_vgcx.u_dirty & VGCX_UDIRTY_FOG) {
+                    float is_ortho = 0.0f;
+                    float fmode = fog_mode_code(g_vgcx.fog_type, &is_ortho);
+                    g_vgcx.u_fparams[0] = fmode;
+                    g_vgcx.u_fparams[1] = g_vgcx.fog_start;
+                    g_vgcx.u_fparams[2] = g_vgcx.fog_inv_range;
+                    g_vgcx.u_fparams[3] = is_ortho;
+                    g_vgcx.u_fcol[0]    = g_vgcx.fog_color_f[0];
+                    g_vgcx.u_fcol[1]    = g_vgcx.fog_color_f[1];
+                    g_vgcx.u_fcol[2]    = g_vgcx.fog_color_f[2];
+                    g_vgcx.u_fcol[3]    = -1.0f;
+                    g_vgcx.u_dirty &= ~VGCX_UDIRTY_FOG;
+                }
+                write_u_f32(fbuf, prog->u_fog_color, g_vgcx.u_fcol, 4u);
+            } else {
                 bool alpha_always_pass =
                     (g_vgcx.alpha_comp0 == VGCX_ALWAYS && g_vgcx.alpha_comp1 == VGCX_ALWAYS &&
                      (g_vgcx.alpha_op == VGCX_AOP_AND || g_vgcx.alpha_op == VGCX_AOP_OR || g_vgcx.alpha_op == VGCX_AOP_XNOR)) ||
                     ((g_vgcx.alpha_comp0 == VGCX_ALWAYS || g_vgcx.alpha_comp1 == VGCX_ALWAYS) && g_vgcx.alpha_op == VGCX_AOP_OR);
-                alpha_op_f = alpha_always_pass ? -1.0f : (float)g_vgcx.alpha_op;
+                float fcol[4] = {
+                    g_vgcx.fog_color_f[0],
+                    g_vgcx.fog_color_f[1],
+                    g_vgcx.fog_color_f[2],
+                    alpha_always_pass ? -1.0f : (float)g_vgcx.alpha_op
+                };
+                write_u_f32(fbuf, prog->u_fog_color, fcol, 4u);
             }
-            float fcol[4] = {
-                g_vgcx.fog_color_f[0],
-                g_vgcx.fog_color_f[1],
-                g_vgcx.fog_color_f[2],
-                alpha_op_f
-            };
-            write_u_f32(fbuf, prog->u_fog_color, fcol, 4u);
         }
     }
 }
@@ -1055,12 +1245,36 @@ static void pack_gpu_vertices(const VgcxVertex *src, uint32_t count,
             uint8_t s = (v->pnmtx < VGCX_MAX_POS_MTX) ? v->pnmtx : 0u;
             const VgxMtx34 *pm = &g_vgcx.pos_mtx[s];
             const VgxMtx34 *nm = &g_vgcx.nrm_mtx[s];
+#if defined(__ARM_NEON)
+            const float px_arr[4] = { (*pm)[0][0], (*pm)[1][0], (*pm)[2][0], 0.0f };
+            const float py_arr[4] = { (*pm)[0][1], (*pm)[1][1], (*pm)[2][1], 0.0f };
+            const float pz_arr[4] = { (*pm)[0][2], (*pm)[1][2], (*pm)[2][2], 0.0f };
+            const float pt_arr[4] = { (*pm)[0][3], (*pm)[1][3], (*pm)[2][3], 0.0f };
+            float32x4_t pv = vld1q_f32(pt_arr);
+            pv = vmlaq_n_f32(pv, vld1q_f32(px_arr), v->pos[0]);
+            pv = vmlaq_n_f32(pv, vld1q_f32(py_arr), v->pos[1]);
+            pv = vmlaq_n_f32(pv, vld1q_f32(pz_arr), v->pos[2]);
+            o->pos[0] = vgetq_lane_f32(pv, 0);
+            o->pos[1] = vgetq_lane_f32(pv, 1);
+            o->pos[2] = vgetq_lane_f32(pv, 2);
+
+            const float nx_arr[4] = { (*nm)[0][0], (*nm)[1][0], (*nm)[2][0], 0.0f };
+            const float ny_arr[4] = { (*nm)[0][1], (*nm)[1][1], (*nm)[2][1], 0.0f };
+            const float nz_arr[4] = { (*nm)[0][2], (*nm)[1][2], (*nm)[2][2], 0.0f };
+            float32x4_t nv = vmulq_n_f32(vld1q_f32(nx_arr), v->nrm[0]);
+            nv = vmlaq_n_f32(nv, vld1q_f32(ny_arr), v->nrm[1]);
+            nv = vmlaq_n_f32(nv, vld1q_f32(nz_arr), v->nrm[2]);
+            o->nrm[0] = vgetq_lane_f32(nv, 0);
+            o->nrm[1] = vgetq_lane_f32(nv, 1);
+            o->nrm[2] = vgetq_lane_f32(nv, 2);
+#else
             o->pos[0] = (*pm)[0][0] * v->pos[0] + (*pm)[0][1] * v->pos[1] + (*pm)[0][2] * v->pos[2] + (*pm)[0][3];
             o->pos[1] = (*pm)[1][0] * v->pos[0] + (*pm)[1][1] * v->pos[1] + (*pm)[1][2] * v->pos[2] + (*pm)[1][3];
             o->pos[2] = (*pm)[2][0] * v->pos[0] + (*pm)[2][1] * v->pos[1] + (*pm)[2][2] * v->pos[2] + (*pm)[2][3];
             o->nrm[0] = (*nm)[0][0] * v->nrm[0] + (*nm)[0][1] * v->nrm[1] + (*nm)[0][2] * v->nrm[2];
             o->nrm[1] = (*nm)[1][0] * v->nrm[0] + (*nm)[1][1] * v->nrm[1] + (*nm)[1][2] * v->nrm[2];
             o->nrm[2] = (*nm)[2][0] * v->nrm[0] + (*nm)[2][1] * v->nrm[1] + (*nm)[2][2] * v->nrm[2];
+#endif
         } else {
             o->pos[0] = v->pos[0]; o->pos[1] = v->pos[1]; o->pos[2] = v->pos[2];
             o->nrm[0] = v->nrm[0]; o->nrm[1] = v->nrm[1]; o->nrm[2] = v->nrm[2];
@@ -1125,23 +1339,27 @@ static VgcxSpecShaderEntry *resolve_spec_shader(bool is_vert, uint64_t hash,
     const uint64_t salted_key = hash ^ stage_salt;
 
     VgxmShader *sh = NULL;
+    bool sh_owned = false;
     if (g_vgcx.spec_lookup_cb) {
         sh = g_vgcx.spec_lookup_cb(is_vert, salted_key, stem, g_vgcx.spec_lookup_user);
+        sh_owned = false;
     }
     if (!sh && g_vgcx.spec_bank) {
         sh = vgxm_bank_get_shader(g_vgcx.spec_bank, stem,
                                   is_vert ? VGXM_STAGE_VERTEX : VGXM_STAGE_FRAGMENT);
+        sh_owned = (sh != NULL);
     }
 
     if (!sh && (g_vgcx.runtime_cg_dir[0] || g_vgcx.miss_dump_dir[0] ||
                 g_vgcx.spec_miss_cb || g_vgcx.spec_lookup_cb)) {
-        char cg_buf[8192];
-        size_t len = is_vert ? vgcx_shadergen_emit_vert_cg(vkey, cg_buf, sizeof(cg_buf))
-                             : vgcx_shadergen_emit_frag_cg(fkey, cg_buf, sizeof(cg_buf));
+        char *cg_buf = g_vgcx.spec_cg_buf;
+        size_t len = is_vert ? vgcx_shadergen_emit_vert_cg(vkey, cg_buf, sizeof(g_vgcx.spec_cg_buf))
+                             : vgcx_shadergen_emit_frag_cg(fkey, cg_buf, sizeof(g_vgcx.spec_cg_buf));
         if (len > 0u) {
             if (g_vgcx.spec_lookup_cb) {
                 const uint64_t cg_hash = vgcx_cg_fnv1a64(cg_buf, len) ^ stage_salt;
                 sh = g_vgcx.spec_lookup_cb(is_vert, cg_hash, NULL, g_vgcx.spec_lookup_user);
+                sh_owned = false;
             }
             if (!sh) {
                 if (g_vgcx.miss_dump_dir[0]) {
@@ -1153,6 +1371,7 @@ static VgcxSpecShaderEntry *resolve_spec_shader(bool is_vert, uint64_t hash,
                 if (g_vgcx.runtime_cg_dir[0]) {
                     sh = vgxm_shader_from_cg_cached(g_vgcx.runtime_cg_dir, cg_buf, len,
                                                     is_vert ? VGXM_STAGE_VERTEX : VGXM_STAGE_FRAGMENT);
+                    sh_owned = (sh != NULL);
                 }
             }
         }
@@ -1165,6 +1384,7 @@ static VgcxSpecShaderEntry *resolve_spec_shader(bool is_vert, uint64_t hash,
         e->hash        = hash;
         e->shader      = sh;
         e->in_use      = true;
+        e->owned       = sh_owned;
         e->miss_cached = (sh == NULL);
         htab[hslot]    = (int16_t)new_idx;
         if (sh) {
@@ -1187,7 +1407,7 @@ static VgcxSpecShaderEntry *resolve_spec_shader(bool is_vert, uint64_t hash,
             g_vgcx.stats.spec_shaders_resident = g_vgcx.spec_vcount + g_vgcx.spec_fcount;
             return e;
         }
-    } else if (sh) {
+    } else if (sh && sh_owned) {
         vgxm_shader_destroy(sh);
     }
     return NULL;
@@ -1233,6 +1453,7 @@ static void issue_gpu_draw(VgcxPrimitive prim, const void *gpu_vbo, uint32_t ver
                 active_prog   = &g_vgcx.cached_spec_prog;
                 tier_idx      = 4u;
                 spec_tex_mask = fe->tex_mask;
+                g_vgcx.cached_spec_num_tgens = vk.num_tex_gens;
                 spec_vhash    = vh;
                 spec_fhash    = fh;
             }
@@ -1278,7 +1499,9 @@ static void issue_gpu_draw(VgcxPrimitive prim, const void *gpu_vbo, uint32_t ver
     const VgcxShaderProgram *active_prog = g_vgcx.cached_active_prog;
     uint8_t tier_idx = g_vgcx.cached_tier;
     if (tier_idx == 4u) g_vgcx.stats.spec_shader_hits++;
-    else if (g_vgcx.ztex_op == VGCX_ZT_DISABLE && (g_vgcx.spec_bank || g_vgcx.miss_dump_dir[0] || g_vgcx.runtime_cg_dir[0])) {
+    else if (g_vgcx.ztex_op == VGCX_ZT_DISABLE &&
+             (g_vgcx.spec_bank || g_vgcx.spec_lookup_cb || g_vgcx.spec_miss_cb ||
+              g_vgcx.miss_dump_dir[0] || g_vgcx.runtime_cg_dir[0])) {
         g_vgcx.stats.spec_shader_misses++;
     }
 
@@ -1316,29 +1539,60 @@ static void issue_gpu_draw(VgcxPrimitive prim, const void *gpu_vbo, uint32_t ver
         vgxm_bind_pipeline(pipe);
         g_vgcx.last_bound_pipe = pipe;
     }
-    vgxm_set_cull(to_vgxm_cull(g_vgcx.cull_mode));
-    vgxm_set_depth_state(g_vgcx.z_enable, g_vgcx.z_update, to_vgxm_depth_func(g_vgcx.z_func));
+    if (!g_vgcx.hw_state_valid || g_vgcx.last_cull != g_vgcx.cull_mode) {
+        vgxm_set_cull(to_vgxm_cull(g_vgcx.cull_mode));
+        g_vgcx.last_cull = g_vgcx.cull_mode;
+    }
+    if (!g_vgcx.hw_state_valid ||
+        g_vgcx.last_z_enable != g_vgcx.z_enable ||
+        g_vgcx.last_z_update != g_vgcx.z_update ||
+        g_vgcx.last_z_func   != g_vgcx.z_func) {
+        vgxm_set_depth_state(g_vgcx.z_enable, g_vgcx.z_update, to_vgxm_depth_func(g_vgcx.z_func));
+        g_vgcx.last_z_enable = g_vgcx.z_enable;
+        g_vgcx.last_z_update = g_vgcx.z_update;
+        g_vgcx.last_z_func   = g_vgcx.z_func;
+    }
 
     uint32_t lw = (uint32_t)(g_vgcx.line_width / 6u);
     if (lw < 1u) lw = 1u;
-    vgxm_set_line_width(lw);
+    if (!g_vgcx.hw_state_valid || g_vgcx.last_line_width != lw) {
+        vgxm_set_line_width(lw);
+        g_vgcx.last_line_width = lw;
+    }
 
     if (tier_idx == 4u) {
         uint8_t mask = g_vgcx.cached_spec_tex_mask;
         for (uint32_t u = 0; mask != 0u; ++u, mask >>= 1u) {
             if (mask & 1u) {
-                vgxm_bind_texture(u, vgcx_resolve_bound_texture(u));
+                const VgxmTexture *t = NULL;
+                if (g_vgcx.bound_tex[u].valid) {
+                    uint32_t eid = g_vgcx.bound_tex[u].obj.external_id;
+                    if (eid > 0u && eid <= VGCX_MAX_EXTERNAL_TEX) t = g_vgcx.external_tex[eid - 1u];
+                }
+                if (!t) t = vgcx_resolve_bound_texture(u);
+                if (!g_vgcx.hw_state_valid || g_vgcx.last_bound_tex[u] != t) {
+                    vgxm_bind_texture(u, t);
+                    g_vgcx.last_bound_tex[u] = t;
+                }
             }
         }
     } else {
         uint32_t num_units = (tier_idx == 3u) ? 1u : (tier_idx == 0u ? 2u : 4u);
         for (uint32_t u = 0; u < num_units; ++u) {
-            vgxm_bind_texture(u, vgcx_resolve_bound_texture(u));
+            const VgxmTexture *t = vgcx_resolve_bound_texture(u);
+            if (!g_vgcx.hw_state_valid || g_vgcx.last_bound_tex[u] != t) {
+                vgxm_bind_texture(u, t);
+                g_vgcx.last_bound_tex[u] = t;
+            }
         }
     }
 
     upload_uniforms(active_prog, tier_idx, cpu_transformed, active_mtx);
-    vgxm_bind_vertex_stream(0u, gpu_vbo);
+    if (!g_vgcx.hw_state_valid || g_vgcx.last_bound_vbo != gpu_vbo) {
+        vgxm_bind_vertex_stream(0u, gpu_vbo);
+        g_vgcx.last_bound_vbo = gpu_vbo;
+    }
+    g_vgcx.hw_state_valid = true;
 
     VgxmPrimitive gxm_prim = VGXM_PRIM_TRIANGLES;
     if (prim == VGCX_LINES || prim == VGCX_LINESTRIP) gxm_prim = VGXM_PRIM_LINES;

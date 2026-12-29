@@ -25,7 +25,7 @@ static float2 gen_uv2(float4 cfg, float4 r0, float4 r1, float4 r2,
         float q = dot(r2, src);
         if (abs(q) > 1e-5f) { s /= q; t /= q; }
     }
-    return float2(s, t) * cfg.w;
+    return float2(s * cfg.z, t * cfg.w);
 }
 
 void main(

@@ -162,7 +162,13 @@ void vgcx_shadergen_capture_keys(VgcxVertKey *out_vkey, VgcxFragKey *out_fkey) {
     }
 
     fk.fog_enable       = (g_vgcx.fog_type != VGCX_FOG_NONE) ? 1u : 0u;
-    fk.dst_alpha_enable = g_vgcx.dst_alpha_enable ? 1u : 0u;
+    /* On GC/Wii hardware, GXSetDstAlpha replaces only the alpha written to the EFB *after* blending;
+     * it never replaces the source alpha fed into SRCALPHA / INVSRCALPHA blend factors. */
+    bool blend_uses_src_alpha =
+        (g_vgcx.blend_mode == VGCX_BM_BLEND) &&
+        (g_vgcx.blend_src == VGCX_BL_SRCALPHA || g_vgcx.blend_src == VGCX_BL_INVSRCALPHA ||
+         g_vgcx.blend_dst == VGCX_BL_SRCALPHA || g_vgcx.blend_dst == VGCX_BL_INVSRCALPHA);
+    fk.dst_alpha_enable = (g_vgcx.dst_alpha_enable && !blend_uses_src_alpha) ? 1u : 0u;
 
     /* ---- Canonical Vertex Key ---- */
     uint8_t nchans = (used_ch_mask & 2u) ? 2u : (g_vgcx.num_chans > 1u ? 2u : 1u);
@@ -397,7 +403,7 @@ size_t vgcx_shadergen_emit_vert_cg(const VgcxVertKey *k, char *out_buf, size_t b
 
                     if (k->chan[c].color_attn_fn == VGCX_AF_SPOT) {
                         cg_addf(&sb, "            float d = min(ds * lm, 1e15f);\n");
-                        cg_addf(&sb, "            float ca = max(dot(ld, u_light_dir[%u].xyz), 0.0f);\n", (unsigned)i);
+                        cg_addf(&sb, "            float ca = max(dot(-ld, u_light_dir[%u].xyz), 0.0f);\n", (unsigned)i);
                         cg_addf(&sb, "            float top = max(u_light_attn[%u].x + ca * (u_light_attn[%u].y + ca * u_light_attn2[%u].x), 0.0f);\n",
                                 (unsigned)i, (unsigned)i, (unsigned)i);
                         cg_addf(&sb, "            float bot = u_light_attn[%u].z + d * (u_light_attn[%u].w + d * u_light_attn2[%u].y);\n",
@@ -456,7 +462,7 @@ size_t vgcx_shadergen_emit_vert_cg(const VgcxVertKey *k, char *out_buf, size_t b
 
                         if (k->chan[c].alpha_attn_fn == VGCX_AF_SPOT) {
                             cg_addf(&sb, "            float d = min(ds * lm, 1e15f);\n");
-                            cg_addf(&sb, "            float ca = max(dot(ld, u_light_dir[%u].xyz), 0.0f);\n", (unsigned)i);
+                            cg_addf(&sb, "            float ca = max(dot(-ld, u_light_dir[%u].xyz), 0.0f);\n", (unsigned)i);
                             cg_addf(&sb, "            float top = max(u_light_attn[%u].x + ca * (u_light_attn[%u].y + ca * u_light_attn2[%u].x), 0.0f);\n",
                                     (unsigned)i, (unsigned)i, (unsigned)i);
                             cg_addf(&sb, "            float bot = u_light_attn[%u].z + d * (u_light_attn[%u].w + d * u_light_attn2[%u].y);\n",
@@ -746,14 +752,29 @@ size_t vgcx_shadergen_emit_frag_cg(const VgcxFragKey *k, char *out_buf, size_t b
 
         if (k->stage[s].c_op >= VGCX_TEV_COMP_R8_GT) {
             uint8_t op = k->stage[s].c_op;
-            if (op == VGCX_TEV_COMP_R8_GT)
+            if (op == VGCX_TEV_COMP_R8_GT) {
                 cg_addf(&sb, "        float3 cr = %s + (((%s).r > (%s).r) ? %s : float3(0.0f,0.0f,0.0f));\n", cd, ca, cb, cc);
-            else if (op == VGCX_TEV_COMP_R8_EQ)
+            } else if (op == VGCX_TEV_COMP_R8_EQ) {
                 cg_addf(&sb, "        float3 cr = %s + ((abs((%s).r - (%s).r) < 0.002f) ? %s : float3(0.0f,0.0f,0.0f));\n", cd, ca, cb, cc);
-            else if (op == VGCX_TEV_COMP_RGB8_EQ)
+            } else if (op == VGCX_TEV_COMP_GR16_GT) {
+                cg_addf(&sb, "        float3 cr = %s + ((((%s).g * 256.0f + (%s).r) > ((%s).g * 256.0f + (%s).r)) ? %s : float3(0.0f,0.0f,0.0f));\n",
+                        cd, ca, ca, cb, cb, cc);
+            } else if (op == VGCX_TEV_COMP_GR16_EQ) {
+                cg_addf(&sb, "        float3 cr = %s + ((abs(((%s).g * 256.0f + (%s).r) - ((%s).g * 256.0f + (%s).r)) < 0.002f) ? %s : float3(0.0f,0.0f,0.0f));\n",
+                        cd, ca, ca, cb, cb, cc);
+            } else if (op == VGCX_TEV_COMP_BGR24_GT) {
+                cg_addf(&sb, "        float3 cr = %s + ((((%s).b * 65536.0f + (%s).g * 256.0f + (%s).r) > ((%s).b * 65536.0f + (%s).g * 256.0f + (%s).r)) ? %s : float3(0.0f,0.0f,0.0f));\n",
+                        cd, ca, ca, ca, cb, cb, cb, cc);
+            } else if (op == VGCX_TEV_COMP_BGR24_EQ) {
+                cg_addf(&sb, "        float3 cr = %s + ((abs(((%s).b * 65536.0f + (%s).g * 256.0f + (%s).r) - ((%s).b * 65536.0f + (%s).g * 256.0f + (%s).r)) < 0.002f) ? %s : float3(0.0f,0.0f,0.0f));\n",
+                        cd, ca, ca, ca, cb, cb, cb, cc);
+            } else if (op == VGCX_TEV_COMP_RGB8_EQ) {
                 cg_addf(&sb, "        float3 cr = %s + (%s) * step(abs((%s) - (%s)), float3(0.002f,0.002f,0.002f));\n", cd, cc, ca, cb);
-            else
-                cg_addf(&sb, "        float3 cr = %s + (%s) * step(%s, %s);\n", cd, cc, cb, ca);
+            } else {
+                /* VGCX_TEV_COMP_RGB8_GT: per-component strict greater-than (not >=) */
+                cg_addf(&sb, "        float3 cr = %s + (%s) * float3(((%s).r > (%s).r) ? 1.0f : 0.0f, ((%s).g > (%s).g) ? 1.0f : 0.0f, ((%s).b > (%s).b) ? 1.0f : 0.0f);\n",
+                        cd, cc, ca, cb, ca, cb, ca, cb);
+            }
         } else {
             const char *sign = (k->stage[s].c_op == VGCX_TEV_SUB) ? "-" : "+";
             const char *bias = (k->stage[s].c_bias == VGCX_TB_ADDHALF) ? " + 0.5f" :

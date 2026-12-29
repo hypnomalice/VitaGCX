@@ -400,26 +400,28 @@ done:
 uint64_t vgcx_dl_hash_layout(const VgcxVertexLayout *layout, uint8_t vat_mask) {
     uint64_t h = 0xCBF29CE484222325ull;
     if (!layout) return h;
-    const uint8_t *b = (const uint8_t *)layout->vcd;
-    for (size_t i = 0; i < sizeof(layout->vcd); ++i) {
-        h ^= b[i];
+    for (uint32_t a = 0; a < VGCX_MAX_VTX_ATTRS; ++a) {
+        h ^= (uint32_t)layout->vcd[a];
         h *= 0x100000001B3ull;
     }
     for (uint32_t f = 0; f < VGCX_MAX_VTX_FMTS; ++f) {
         if (!(vat_mask & (1u << f))) continue;
-        const uint8_t *vb = (const uint8_t *)layout->vat[f];
-        for (size_t i = 0; i < sizeof(layout->vat[f]); ++i) {
-            h ^= vb[i];
+        for (uint32_t a = 0; a < VGCX_MAX_VTX_ATTRS; ++a) {
+            const VgcxVatAttr *va = &layout->vat[f][a];
+            uint32_t packed = ((uint32_t)va->cnt & 0xFFu) |
+                              (((uint32_t)va->type & 0xFFu) << 8) |
+                              (((uint32_t)va->frac & 0xFFu) << 16);
+            h ^= packed;
             h *= 0x100000001B3ull;
         }
     }
-    const uint8_t *ab = (const uint8_t *)layout->arrays;
-    for (size_t i = 0; i < sizeof(layout->arrays); ++i) {
-        h ^= ab[i];
+    for (uint32_t a = 0; a < VGCX_MAX_VTX_ATTRS; ++a) {
+        uintptr_t ptr = (uintptr_t)layout->arrays[a];
+        h ^= (uint64_t)ptr;
         h *= 0x100000001B3ull;
     }
-    for (size_t i = 0; i < sizeof(layout->strides); ++i) {
-        h ^= layout->strides[i];
+    for (uint32_t a = 0; a < VGCX_MAX_VTX_ATTRS; ++a) {
+        h ^= layout->strides[a];
         h *= 0x100000001B3ull;
     }
     h ^= layout->default_pnmtx;
